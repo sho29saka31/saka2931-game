@@ -37,7 +37,7 @@ export default function Client() {
   const click = (i: number) => {
     if (b[i] || over) return;
     let next = b.map((v, j) => j === i ? "X" : v) as Cell[];
-    if (!winner(next) && !next.every(Boolean)) next = next.map((v, j) => j === cpuMove(next) ? "O" : v) as Cell[];
+    if (!winner(next) && !next.every(Boolean)) { const m = cpuMove(next); next = next.map((v, j) => j === m ? "O" : v) as Cell[]; }
     setB(next);
     const nw = winner(next);
     if (nw === "X") setScore((s) => ({ ...s, win: s.win + 1 }));
