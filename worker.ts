@@ -1,7 +1,7 @@
 import handler from "vinext/server/fetch-handler";
 export * from "vinext/server/fetch-handler";
 
-// 緊急メンテナンス: 管理画面 の機能フラグ(service=game)が有効なあいだ、メンテナンス画面(503)を返す。
+// 緊急メンテナンス: 機能フラグ(service=game)が有効なあいだ、メンテナンス画面(503)を返す。
 // フラグは、saka2931.jp(service)の公開 API から取得する(このサイトには DB がないため)。取得に失敗したときは、止めない(通常どおり表示)。
 const FLAG_URL = "https://saka2931.jp/api/maintenance/game";
 const CACHE_MS = 20_000;
