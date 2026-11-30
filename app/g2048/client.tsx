@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { btn } from "../components/GameShell";
 import { useBest } from "../components/useBest";
-import { addRandom, type Board, type Dir, isOver, move, newGame } from "./logic";
+import { addRandom, type Board, type Dir, empty, isOver, move, newGame } from "./logic";
 
 const COLORS: Record<number, string> = {
   0: "bg-gray-100", 2: "bg-amber-100 text-gray-800", 4: "bg-amber-200 text-gray-800", 8: "bg-orange-300 text-gray-900",
@@ -56,7 +56,7 @@ export default function Client() {
           play(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up"));
         }}
       >
-        {(board ?? Array.from({ length: 4 }, () => Array(4).fill(0))).flat().map((v, i) => (
+        {(board ?? empty()).flat().map((v, i) => (
           <div key={i} className={`flex aspect-square items-center justify-center rounded-md text-2xl font-bold ${COLORS[v] ?? "bg-fuchsia-600 text-white"}`}>
             {v || ""}
           </div>
