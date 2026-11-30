@@ -1,6 +1,6 @@
 # game
 
-ブラウザですぐ遊べる無料のミニゲーム集(2048、神経衰弱、反応速度テスト)。
+ブラウザですぐ遊べる無料のミニゲーム集(2048、スライドパズル、ライトアウト、マインスイーパ、神経衰弱、暗算チャレンジ、数当て、三目並べ、反応速度テスト、もぐらたたき、色当てチャレンジ、タイピング、スネーク、じゃんけん)。ゲームの一覧は `app/games.ts`。
 
 - 公開URL: https://game.saka2931.jp
 - 構成: TypeScript / Next.js (App Router) / [vinext](https://github.com/cloudflare/vinext) / Tailwind CSS / Cloudflare Workers
@@ -15,7 +15,7 @@ npm run start   # ビルド結果をローカルでプレビュー
 npm run deploy  # Cloudflare Workers へデプロイ
 ```
 
-データはすべてブラウザ内で処理され、サーバーには送信されません。
+データはすべてブラウザ内で処理され、サーバーには送信されません(ハイスコアはブラウザの localStorage に保存します)。
 
 ## 環境変数
 
@@ -39,3 +39,9 @@ npm run deploy    # ビルドして本番へデプロイ
 ```
 
 前提: `saka2931.jp` が同じ Cloudflare アカウントのゾーンとして管理されていること(独自ドメインの DNS レコードと証明書は自動で作成されます)。
+
+## 緊急メンテナンス
+
+`worker.ts` が、saka2931.jp の公開 API(`/api/maintenance/game`)から機能フラグを読み(20秒キャッシュ、1.5秒でタイムアウト)、有効なあいだは全ページをメンテナンス画面(HTTP 503、`Retry-After: 600`)にします。`robots.txt`・`sitemap.xml`・`/_next/`・`favicon.ico` は止めません。取得に失敗したときは止めません。
+
+Worker のシークレット `MAINTENANCE_VIEWER_CODE`(任意)を設定すると、`?viewer=<合言葉>` を付けて開いたブラウザ(Cookie `maint-viewer`)だけは、メンテナンス中も通常どおり表示できます。
