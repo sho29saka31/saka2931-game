@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { pageMetadata } from "../lib/seo";
 import { Player } from "./Player";
-import { SCRATCH_WORKS } from "./works";
+import { SCRATCH_USER, SCRATCH_WORKS } from "./works";
 
 export const metadata = pageMetadata({
   title: "Scratch作品",
@@ -18,6 +18,11 @@ export default function Page() {
       <h1 className="mt-3 text-2xl font-bold tracking-tight text-gray-900">Scratch作品</h1>
       <p className="mt-2 text-sm leading-relaxed text-gray-600">
         Scratch で作った作品です。「ここで遊ぶ」を押すと、Scratch のプレイヤーが開きます。作品は Scratch(scratch.mit.edu)から読み込むため、記録や通信は Scratch 側の仕組みになります。
+      </p>
+      <p className="mt-3 text-sm">
+        <a href={`https://scratch.mit.edu/users/${SCRATCH_USER}/`} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">
+          Scratch のプロフィール({SCRATCH_USER})を見る ↗
+        </a>
       </p>
       <ul className="mt-8 grid gap-8 border-t border-gray-900 pt-6 sm:grid-cols-2">
         {SCRATCH_WORKS.map((w, i) => (
