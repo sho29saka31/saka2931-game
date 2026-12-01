@@ -12,6 +12,8 @@ export const games: Game[] = [
   { slug: "slide", category: "puzzle", name: "スライドパズル", description: "1から15のタイルを動かして順番に並べる" },
   { slug: "lights", category: "puzzle", name: "ライトアウト", description: "5×5の明かりを全部消す。押すと上下左右も反転する" },
   { slug: "mines", category: "puzzle", name: "マインスイーパ", description: "地雷を避けて、9×9のマスを全部開く" },
+  { slug: "beam", category: "puzzle", name: "光のみち", description: "鏡を回してレーザーを曲げ、すべての的に光を通す。全30ステージ" },
+  { slug: "onestroke", category: "puzzle", name: "ひと筆ぬり", description: "スタートからなぞって、全部のマスを一度ずつ通る。盤面は毎回ちがう" },
   { slug: "memory", category: "brain", name: "神経衰弱", description: "絵柄のペアを少ない手数で揃える" },
   { slug: "math", category: "brain", name: "暗算チャレンジ", description: "60秒でいくつ解けるか。足し算、引き算、かけ算" },
   { slug: "guess", category: "brain", name: "数当て", description: "1から100の数字を、ヒントを頼りに当てる" },
@@ -20,6 +22,7 @@ export const games: Game[] = [
   { slug: "whack", category: "speed", name: "もぐらたたき", description: "出てきたもぐらを30秒でできるだけたたく" },
   { slug: "color", category: "speed", name: "色当てチャレンジ", description: "文字の意味ではなく、文字の色を答える" },
   { slug: "typing", category: "speed", name: "タイピング", description: "英単語を60秒でいくつ打てるか" },
+  { slug: "orbit", category: "speed", name: "軌道ジャンプ", description: "惑星のまわりを回る光を、タップで次の惑星へ飛ばす。隕石に注意" },
   { slug: "snake", category: "play", name: "スネーク", description: "エサを食べて伸びるヘビを操作する" },
   { slug: "janken", category: "play", name: "じゃんけん", description: "CPUと勝負して、連勝記録をのばす" },
 ];
