@@ -17,6 +17,8 @@ export default defineConfig({
     },
     env: {
       ASSETS: bindings.assets(),
+      // 緊急メンテナンスの写し(管理画面が書き、各サイトが読む。キー maintenance:<service>)
+      FLAGS: bindings.kv({ id: "c918fb0af17f472c8fd4f6ef785cc1f4" }),
     },
   }),
 });
