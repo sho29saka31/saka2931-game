@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { pageMetadata } from "./lib/seo";
 import { Catalog } from "./components/Catalog";
 import { categories, games } from "./games";
@@ -13,6 +14,16 @@ export default function Home() {
       <div className="mt-10">
         <Catalog items={games} categories={categories} />
       </div>
+      <section className="mt-12">
+        <h2 className="border-b border-gray-900 pb-2 text-sm font-bold text-gray-900">Scratch作品</h2>
+        <Link href="/scratch" className="group flex items-baseline gap-4 border-b border-gray-200 py-3 hover:bg-gray-100/70">
+          <span className="min-w-0 flex-1">
+            <span className="block font-medium text-gray-900 group-hover:text-accent">Scratch で作った作品集</span>
+            <span className="mt-0.5 block text-sm text-gray-500">Scratch で作ったゲームを、このサイトの中でそのまま遊べます</span>
+          </span>
+          <span aria-hidden className="text-gray-300 group-hover:text-accent">→</span>
+        </Link>
+      </section>
     </main>
   );
 }
