@@ -17,3 +17,10 @@
 body {
   background-color: #f9fafb;
 }
+
+/* リバーシの石を置いた・裏返したときの動き */
+@keyframes pop {
+  0% { transform: scale(0.6); }
+  60% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
