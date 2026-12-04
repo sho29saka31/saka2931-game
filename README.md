@@ -44,6 +44,6 @@ npm run deploy    # ビルドして本番へデプロイ
 
 ## 緊急メンテナンス
 
-`worker.ts` が、saka2931.jp の公開 API(`/api/maintenance/game`)から機能フラグを読み(20秒キャッシュ、1.5秒でタイムアウト)、有効なあいだは全ページをメンテナンス画面(HTTP 503、`Retry-After: 600`)にします。`robots.txt`・`sitemap.xml`・`/_next/`・`favicon.ico` は止めません。取得に失敗したときは止めません。
+`worker.ts` が機能フラグを読み、有効なあいだは全ページをメンテナンス画面(HTTP 503、`Retry-After: 600`)にします。フラグは、まず Workers KV(`FLAGS` の `maintenance:game`。管理画面が切り替えのたびに書き写す)から読み、キーが無いときだけ saka2931.jp の公開 API(`/api/maintenance/game`、1.5秒でタイムアウト)から取得します。結果は同じ実行環境で1分使い回し、KV 側の読み取りも最大1分キャッシュされるため、切り替えの反映は最大およそ2分遅れます。`robots.txt`・`sitemap.xml`・`/_next/`・`favicon.ico` は止めません。取得に失敗したときは止めません。
 
 Worker のシークレット `MAINTENANCE_VIEWER_CODE`(任意)を設定すると、`?viewer=<合言葉>` を付けて開いたブラウザ(Cookie `maint-viewer`)だけは、メンテナンス中も通常どおり表示できます。
