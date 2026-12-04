@@ -40,15 +40,54 @@ async function isMaintenance(env: Env): Promise<boolean> {
 
 const PAGE = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>メンテナンス中 | saka2931.jp</title></head><body style="font-family:-apple-system,BlinkMacSystemFont,'Hiragino Sans','Noto Sans JP',sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.25rem;line-height:1.8;color:#1f2937"><h1 style="font-size:1.4rem">メンテナンス中です</h1><p>ただいま、メンテナンスのため、このサイトをご利用いただけません。作業が終わり次第、再開します。</p><p><a href="https://status.saka2931.jp">ステータスページで、状況を確認する</a></p></body></html>`;
 
-function viewerOk(request: Request, env: { MAINTENANCE_VIEWER_CODE?: string }): { ok: boolean; redirect?: Response } {
+// 運営者の確認用(?viewer=合言葉)。Cookie には合言葉そのものではなく、合言葉を鍵にした HMAC-SHA256 を入れる
+// (Cookie が漏れても合言葉は分からず、`;` などを含む合言葉でも Cookie が壊れない)。照合は定数時間で行う。
+const enc = new TextEncoder();
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const x = enc.encode(a);
+  const y = enc.encode(b);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
+async function viewerToken(code: string): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", enc.encode(code), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode("maint-viewer:v1")));
+  let bin = "";
+  for (const b of sig) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function viewerOk(request: Request, env: { MAINTENANCE_VIEWER_CODE?: string }): Promise<{ ok: boolean; redirect?: Response }> {
   const code = env.MAINTENANCE_VIEWER_CODE;
   if (!code) return { ok: false };
   const url = new URL(request.url);
-  if (url.searchParams.get("viewer") === code) {
+  const given = url.searchParams.get("viewer");
+  if (given !== null && timingSafeEqual(given, code)) {
     url.searchParams.delete("viewer");
-    return { ok: true, redirect: new Response(null, { status: 302, headers: { Location: url.toString(), "Set-Cookie": `maint-viewer=${code}; Path=/; HttpOnly; Secure; SameSite=Lax` } }) };
+    const token = await viewerToken(code);
+    return { ok: true, redirect: new Response(null, { status: 302, headers: { Location: url.toString(), "Set-Cookie": `maint-viewer=${token}; Path=/; HttpOnly; Secure; SameSite=Lax` } }) };
   }
-  return { ok: /(?:^|; )maint-viewer=([^;]*)/.exec(request.headers.get("cookie") ?? "")?.[1] === code };
+  const got = /(?:^|; )maint-viewer=([^;]*)/.exec(request.headers.get("cookie") ?? "")?.[1];
+  return { ok: !!got && timingSafeEqual(got, await viewerToken(code)) };
+}
+
+// どの応答にも付けるセキュリティヘッダー(vinext は next.config の headers を使わない可能性があるため、Worker で付ける)
+// Permissions-Policy は付けない(埋め込んだ Scratch の作品が、カメラ・マイクの拡張機能を使えなくなるため)
+const SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+};
+
+function withSecurityHeaders(res: Response): Response {
+  if (res.status === 101) return res; // WebSocket の切り替えは、そのまま返す
+  // リダイレクトや fetch の応答はヘッダーが変更できないことがあるので、作り直してから付ける
+  const out = new Response(res.body, res);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) if (!out.headers.has(k)) out.headers.set(k, v);
+  return out;
 }
 
 export default {
@@ -56,14 +95,14 @@ export default {
     const { pathname } = new URL(request.url);
     const exempt = pathname === "/robots.txt" || pathname === "/sitemap.xml" || pathname.startsWith("/_next/") || pathname === "/favicon.ico";
     if (!exempt) {
-      const v = viewerOk(request, env);
-      if (v.redirect) return v.redirect;
+      const v = await viewerOk(request, env);
+      if (v.redirect) return withSecurityHeaders(v.redirect);
       if (!v.ok && (await isMaintenance(env))) {
-        return new Response(PAGE, { status: 503, headers: { "Content-Type": "text/html; charset=utf-8", "Retry-After": "600", "Cache-Control": "no-store" } });
+        return withSecurityHeaders(new Response(PAGE, { status: 503, headers: { "Content-Type": "text/html; charset=utf-8", "Retry-After": "600", "Cache-Control": "no-store" } }));
       }
     }
     // vinext の既定の入口(関数、または fetch を持つオブジェクト)へ、そのまま渡す
     const h = handler as unknown as ((r: Request, e: unknown, c: unknown) => Promise<Response>) | { fetch: (r: Request, e: unknown, c: unknown) => Promise<Response> };
-    return typeof h === "function" ? h(request, env, ctx) : h.fetch(request, env, ctx);
+    return withSecurityHeaders(await (typeof h === "function" ? h(request, env, ctx) : h.fetch(request, env, ctx)));
   },
 };
