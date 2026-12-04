@@ -7,3 +7,6 @@ next-env.d.ts
 .cloudflare/
 !.env.example
 .DS_Store
+
+# TypeScript の増分ビルドの記録(手元ごとに変わる)
+*.tsbuildinfo
