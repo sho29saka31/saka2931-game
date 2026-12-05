@@ -6,6 +6,8 @@ next-env.d.ts
 .vinext/
 .cloudflare/
 !.env.example
+# 公開してよい値(GTMのコンテナIDなど)だけを置く本番用の設定。リポジトリに含める
+!.env.production
 .DS_Store
 
 # TypeScript の増分ビルドの記録(手元ごとに変わる)
