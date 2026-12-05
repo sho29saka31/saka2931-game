@@ -25,7 +25,7 @@ npm run deploy  # Cloudflare Workers へデプロイ
 |---|---|
 | `NEXT_PUBLIC_GTM_CONTAINER_ID` | Google Tag Manager のコンテナID(例: `GTM-XXXXXXX`)。未設定なら GTM も Cookie 同意バナーも無効。 |
 
-`.env.example` を `.env`(または `.env.production`)にコピーして設定します。`NEXT_PUBLIC_` の値は**ビルド時に埋め込まれる**ため、デプロイするビルド環境(ローカル、または Cloudflare のビルド設定)で指定してください。GTM は Consent Mode v2 に対応し、同意(`.saka2931.jp` 共通の Cookie)を得てから読み込みます。
+本番の値は、リポジトリに含めた `.env.production` に入っています(saka2931.jp・auth・status と共有する GTM コンテナ `GTM-PWTSL5MF`)。`NEXT_PUBLIC_` の値は**ビルド時に埋め込まれる**ため、変えたら再ビルド・再デプロイが必要です。手元で上書きするときは `.env.production.local` を使います(`.env.local` などに空の `NEXT_PUBLIC_GTM_CONTAINER_ID=` があると、そちらが優先されて GTM が無効になります)。GTM は Consent Mode v2 に対応し、同意(`.saka2931.jp` 共通の Cookie)を得てから読み込みます。
 
 ## SEO
 
