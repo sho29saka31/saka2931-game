@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   acceptCookies,
   denyConsent,
@@ -14,6 +14,7 @@ const GTM_CONTAINER_ID = process.env.NEXT_PUBLIC_GTM_CONTAINER_ID;
 
 export default function CookieBanner() {
   const [visible, setVisible] = useState(false);
+  const bannerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     // GTMコンテナ未設定の間は
@@ -49,10 +50,26 @@ export default function CookieBanner() {
     };
   }, [visible]);
 
+  // バナーが出ている間は、ページの下に、バナーの高さの余白を足す(フッターがバナーの下に隠れて、見えなくなるのを防ぐ)
+  useEffect(() => {
+    const el = bannerRef.current;
+    if (!visible || !el) return;
+    const apply = () => {
+      document.body.style.paddingBottom = `${el.offsetHeight}px`;
+    };
+    apply();
+    const ro = new ResizeObserver(apply);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      document.body.style.paddingBottom = "";
+    };
+  }, [visible]);
+
   if (!GTM_CONTAINER_ID || !visible) return null;
 
   return (
-    <div className="fixed bottom-0 left-0 right-0 w-full max-w-[100vw] box-border bg-gray-800/95 backdrop-blur-sm text-white p-4 sm:p-5 shadow-[0_-2px_15px_rgba(0,0,0,0.3)] z-2147483647 max-h-screen">
+    <div ref={bannerRef} className="fixed bottom-0 left-0 right-0 w-full max-w-[100vw] box-border bg-gray-800/95 backdrop-blur-sm text-white p-4 sm:p-5 shadow-[0_-2px_15px_rgba(0,0,0,0.3)] z-2147483647 max-h-screen">
       <div className="max-w-6xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-5">
         <p className="text-[13px] sm:text-sm leading-relaxed flex-1 m-0">
           本サイトでは、アクセス解析のためにCookieを使用する場合があります。
