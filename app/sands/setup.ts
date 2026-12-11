@@ -5,7 +5,7 @@ export type Control = "auto" | "touch" | "mouse" | "pad";
 export type Setup = { quality: QualityPref; control: Control; fp: boolean; look: number; invert: boolean };
 
 const KEY = "sands-setup";
-export const DEFAULT_SETUP: Setup = { quality: "auto", control: "auto", fp: false, look: 1, invert: false };
+export const DEFAULT_SETUP: Setup = { quality: "auto", control: "auto", fp: true, look: 1, invert: false };
 
 export const QUALITY_HINT: Record<QualityPref, string> = {
   auto: "動きの重さを見て自動で調整",
@@ -32,7 +32,9 @@ export function loadSetup(): Setup | null {
   try {
     const raw = localStorage.getItem(KEY);
     if (!raw) return null;
-    const o = JSON.parse(raw) as Partial<Setup>;
+    const o = JSON.parse(raw) as Partial<Setup> & { v?: number };
+    // 前の版の保存は、はじめの視点を「目線」に変えてから使う(一度だけ)
+    if (!o.v) o.fp = true;
     return {
       quality: loadQuality(),
       control: o.control && o.control in CONTROL_LABEL ? o.control : "auto",
@@ -47,5 +49,5 @@ export function loadSetup(): Setup | null {
 
 export function saveSetup(s: Setup) {
   saveQuality(s.quality);
-  localStorage.setItem(KEY, JSON.stringify({ control: s.control, fp: s.fp, look: s.look, invert: s.invert }));
+  localStorage.setItem(KEY, JSON.stringify({ v: 2, control: s.control, fp: s.fp, look: s.look, invert: s.invert }));
 }
