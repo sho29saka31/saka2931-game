@@ -9,6 +9,13 @@ export type PlayerState = {
   slope: number;
 };
 export type PlayerInput = { mx: number; mz: number; run: boolean; jumpPressed: boolean; jumpHeld: boolean; camYaw: number; busy: boolean };
+/** 置いたブロックとの当たり。壁なら true、頭の上の天井の高さ */
+export type Solids = {
+  wall: (x: number, z: number, y: number) => boolean;
+  ceil: (x: number, z: number, y: number) => number;
+  /** ブロックをのぞいた地面(坂の向きはこれで決める) */
+  terrain?: Ground;
+};
 
 const WALK = 5.2, RUN = 8.6, SWIM = 3.2;
 const GRAVITY = 28, JUMP_V = 9.6;
@@ -28,7 +35,7 @@ export function gradient(g: Ground, x: number, z: number) {
   return { gx, gz, s: Math.hypot(gx, gz) };
 }
 
-export function stepPlayer(p: PlayerState, inp: PlayerInput, dt: number, ground: Ground): "jump" | "land" | "splash" | "edge" | null {
+export function stepPlayer(p: PlayerState, inp: PlayerInput, dt: number, ground: Ground, solids?: Solids): "jump" | "land" | "splash" | "edge" | null {
   let ev: "jump" | "land" | "splash" | "edge" | null = null;
   const fx = -Math.sin(inp.camYaw), fz = -Math.cos(inp.camYaw);
   const rx = -fz, rz = fx;
@@ -44,7 +51,9 @@ export function stepPlayer(p: PlayerState, inp: PlayerInput, dt: number, ground:
 
   let speed = p.swimming ? SWIM : inp.run ? RUN : WALK;
   if (inp.busy && !inp.run) speed *= 0.75; // 掘りながらはゆっくり
-  const grad = gradient(ground, p.x, p.z);
+  // ブロックの上は平ら。地面の上では地面の傾きをみる
+  const onBlock = !!solids?.terrain && g0 > solids.terrain(p.x, p.z) + 0.02;
+  const grad = onBlock ? { gx: 0, gz: 0, s: 0 } : gradient(solids?.terrain ?? ground, p.x, p.z);
   p.slope = grad.s;
   // 上り坂では少し遅くなる
   if (p.onGround && mag > 0.01) {
@@ -82,6 +91,7 @@ export function stepPlayer(p: PlayerState, inp: PlayerInput, dt: number, ground:
 
   // 横の移動。登れない壁は、その向きだけ止める
   const tryMove = (nx: number, nz: number) => {
+    if (solids?.wall(nx, nz, p.y)) return false;
     const g1 = ground(nx, nz);
     const d = Math.hypot(nx - p.x, nz - p.z);
     if (d < 1e-6) return true;
@@ -114,6 +124,11 @@ export function stepPlayer(p: PlayerState, inp: PlayerInput, dt: number, ground:
   } else {
     p.vy -= GRAVITY * dt;
     p.y += p.vy * dt;
+    if (solids && p.vy > 0) {
+      // 天井に頭をぶつけたら止まる
+      const c = solids.ceil(p.x, p.z, p.y - p.vy * dt);
+      if (p.y + 1.8 > c) { p.y = c - 1.8; p.vy = 0; }
+    }
     if (p.y <= g) {
       if (!p.onGround && p.vy < -6) ev = ev ?? "land";
       p.y = g; p.vy = 0; p.onGround = true;

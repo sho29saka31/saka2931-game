@@ -1,30 +1,50 @@
 // すなの大地の描画と進行。client.tsx から動的に読み込む。
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import {
-  CELL, HALF, MAT, MAT_NAME, MESAS, N, NT, OASIS, SIZE, SPAWN, TILE, WATER, Terrain, baseHeight, cellX, fbm, mesaAt, smoothstep,
+  CELL, HALF, MAT, MAT_NAME, MESAS, N, NT, OASIS, ORE, ORE_NAME, REGIONS, SIZE, SPAWN, TILE, WATER, Terrain,
+  baseHeight, canyonW, cellX, fbm, greenAt, mesaAt, mountW, oreAt, smoothstep,
 } from "./terrain";
+import {
+  BLOCKS, Blocks, HOTBAR, ITEM_NAME, RECIPES, blockOf, blockY, craft as craftItem, soilOf, takeSoil,
+  type Block, type ItemId, type Stock,
+} from "./blocks";
 import { placeTreasures, type Treasure } from "./treasures";
-import { gradient, newPlayer, stepPlayer, type PlayerState } from "./player";
+import { newPlayer, stepPlayer, type PlayerState, type Solids } from "./player";
 import { Gfx, type GfxInfo } from "../components/gfx";
 import type { Quality, QualityPref } from "../components/quality";
 import { edges, readPad } from "../components/pad";
 
+export type Mode = "dig" | "pile" | "place" | "break" | "chop" | null;
 export type Hud = {
   started: boolean; found: number; total: number; time: number; clock: string; part: string;
   bag: number; cap: number; level: number; size: number; signal: number;
-  aim: { mat: string; depth: number; ok: boolean } | null;
-  toast: string | null; done: boolean; swimming: boolean; mode: "dig" | "pile" | null;
+  /** 狙っているもの(地面の素材、ブロック、木) */
+  aim: { what: string; depth: number } | null;
+  toast: string | null; done: boolean; swimming: boolean; mode: Mode;
   foundIds: number[];
+  slot: number; stock: Stock; fp: boolean; progress: number; ironShovel: boolean; bigBag: boolean; blocks: number;
 };
+/** dig は左クリック(掘る・こわす・木を切る)、pile は右クリック(盛る・置く) */
 export type Input = { mx: number; mz: number; run: boolean; jump: boolean; dig: boolean; pile: boolean };
-export type Save = { found: number[]; time: number; terrain?: string; bag?: number; pos?: [number, number] };
+export type Save = {
+  found: number[]; time: number; terrain?: string; pos?: [number, number];
+  stock?: Stock; blocks?: string; chopped?: number[]; up?: { shovel?: boolean; bag?: boolean };
+};
 export type Handle = {
   input: Input;
   start: (save: Save | null) => void;
   look: (dx: number, dy: number) => void;
   setSize: (i: number) => void;
   cycleSize: () => void;
+  setSlot: (i: number) => void;
+  cycleSlot: (d: number) => void;
+  /** RECIPES の番号のものを作る。作れたら true */
+  craft: (i: number) => boolean;
+  toggleView: () => void;
+  /** 持ち物を開いている間は視点の固定を外す */
+  menu: (open: boolean) => void;
   setMuted: (m: boolean) => void;
   setQuality: (q: QualityPref) => void;
   dispose: () => void;
@@ -34,6 +54,7 @@ export const SIZES = [0.7, 1.2, 1.9];
 export const SIZE_NAME = ["小", "中", "大"];
 const DAY = 360;
 const REACH = 6;
+const PR = 0.32; // 主人公の太さ(ブロックとの当たり)
 const CH = 32; // 地形の描画のかたまり(セル)
 const NC = Math.ceil((N - 1) / CH);
 
@@ -55,6 +76,8 @@ const GRAINS: Record<Quality, { max: number; wind: number; flow: number }> = {
 // 素材の色(sRGB)
 const MAT_COL = [0xcfa86c, 0xe4c690, 0x86583a, 0xb3653f, 0x8f877c].map((c) => new THREE.Color(c));
 const WET = new THREE.Color(0x8a6a48);
+const GRASS = new THREE.Color(0x7d9a46);
+const ORE_COL = [new THREE.Color(0), new THREE.Color(0xb0643a), new THREE.Color(0xf4cf4a), new THREE.Color(0x8fe6f2)];
 
 type Mood = { top: THREE.Color; hor: THREE.Color; light: THREE.Color; li: number; hemi: number; amb: THREE.Color };
 const MOODS: [number, Mood][] = [
@@ -197,6 +220,8 @@ class Sound {
   fanfare() { [523.3, 659.3, 784, 1046.5, 1318.5].forEach((f, i) => this.tone(f, i * 0.12, 0.9, 0.12, "triangle")); }
   jump() { this.tone(330, 0, 0.12, 0.05, "triangle"); }
   splash() { this.tone(160, 0, 0.25, 0.08); }
+  knock(hard: number) { this.tone(150 + hard * 260, 0, 0.09, 0.09, "triangle"); this.crunch(hard, 0.12); }
+  place() { this.tone(120, 0, 0.12, 0.12); this.crunch(0.6, 0.12); }
   setWind(v: number) { if (this.wind && this.ctx) this.wind.gain.setTargetAtTime(v, this.ctx.currentTime, 0.4); }
   setFlow(v: number) { if (this.flow && this.ctx) this.flow.gain.setTargetAtTime(v, this.ctx.currentTime, 0.12); }
   setMuted(m: boolean) { this.muted = m; if (this.master && this.ctx) this.master.gain.setTargetAtTime(m ? 0 : 0.5, this.ctx.currentTime, 0.05); }
@@ -272,7 +297,7 @@ class Grains {
 }
 
 type Rig = {
-  root: THREE.Group; body: THREE.Group; armL: THREE.Group; armR: THREE.Group; legL: THREE.Group; legR: THREE.Group; bag: THREE.Mesh; shovel: THREE.Group; lamp: THREE.Mesh;
+  root: THREE.Group; body: THREE.Group; armL: THREE.Group; armR: THREE.Group; legL: THREE.Group; legR: THREE.Group; bag: THREE.Mesh; shovel: THREE.Group; lamp: THREE.Mesh; held: THREE.Mesh;
 };
 function makeRig(): Rig {
   const root = new THREE.Group();
@@ -319,7 +344,10 @@ function makeRig(): Rig {
   m(new THREE.CylinderGeometry(0.035, 0.035, 1.25, 8), mat(0x8a5a32, 0.7), 0, 0, 0.2, shovel).rotation.x = Math.PI / 2;
   const blade = m(new THREE.BoxGeometry(0.28, 0.03, 0.34), mat(0xb8bcc2, 0.35, 0.8), 0, 0, 0.95, shovel);
   blade.rotation.x = 0.15;
-  return { root, body, armL, armR, legL, legR, bag, shovel, lamp };
+  // 手に持つブロック
+  const held = m(new THREE.BoxGeometry(0.3, 0.3, 0.3), mat(0xffffff, 0.7), 0, -0.8, 0.16, armR);
+  held.visible = false;
+  return { root, body, armL, armR, legL, legR, bag, shovel, lamp, held };
 }
 
 /** お宝の形 */
@@ -375,6 +403,7 @@ export function createSands(
     quality: QualityPref; muted: boolean;
     onInfo?: (i: GfxInfo) => void;
     onPadStart?: () => void;
+    onPadMenu?: () => void;
     onLock?: (locked: boolean) => void;
   },
 ): Handle {
@@ -437,9 +466,33 @@ export function createSands(
   const gMat = groundMaterial(grain);
 
   // ---- 地面(掘れるところ) ----
-  type Chunk = { mesh: THREE.Mesh; i0: number; j0: number; ni: number; nj: number; pos: Float32Array; nor: Float32Array; col: Float32Array };
+  type Chunk = { mesh: THREE.Mesh; i0: number; j0: number; ni: number; nj: number; pos: Float32Array; nor: Float32Array; col: Float32Array; lod: number; cx: number; cz: number };
   const chunks: Chunk[] = [];
   const tmpC = new THREE.Color();
+  // 遠くのかたまりは、頂点を間引いた三角形で描く(頂点は同じものを使う)
+  const lodCache = new Map<string, THREE.BufferAttribute>();
+  function lodIndex(ni: number, nj: number, st: number) {
+    const key = `${ni},${nj},${st}`;
+    let a = lodCache.get(key);
+    if (a) return a;
+    const pts = (n: number) => { const o: number[] = []; for (let v = 0; v < n - 1; v += st) o.push(v); o.push(n - 1); return o; };
+    const xs = pts(ni), zs = pts(nj), idx: number[] = [];
+    for (let b = 0; b < zs.length - 1; b++) for (let q = 0; q < xs.length - 1; q++) {
+      const p0 = zs[b] * ni + xs[q], p1 = zs[b] * ni + xs[q + 1], p2 = zs[b + 1] * ni + xs[q], p3 = zs[b + 1] * ni + xs[q + 1];
+      idx.push(p0, p2, p1, p1, p2, p3);
+    }
+    a = new THREE.BufferAttribute(new Uint32Array(idx), 1);
+    lodCache.set(key, a);
+    return a;
+  }
+  const updateLod = (cx: number, cz: number) => {
+    const near = gfx.level === "low" ? 45 : gfx.level === "mid" ? 70 : 100;
+    for (const c of chunks) {
+      const d = Math.hypot(c.cx - cx, c.cz - cz);
+      const st = d < near ? 1 : d < near * 2 ? 2 : 4;
+      if (st !== c.lod) { c.lod = st; c.mesh.geometry.setIndex(lodIndex(c.ni, c.nj, st)); }
+    }
+  };
   const fillChunk = (c: Chunk) => {
     const { h, L } = tr;
     let ymin = Infinity, ymax = -Infinity;
@@ -459,6 +512,8 @@ export function createSands(
       const cav = avg - y;
       const ao = clamp(1 - cav * 0.32, 0.42, 1.06);
       const m = tr.mat(k);
+      const nv = ((i * 73856093) ^ (j * 19349663)) >>> 0;
+      const jit = 0.95 + ((nv % 1000) / 1000) * 0.1;
       tmpC.copy(MAT_COL[m]);
       if (m === MAT.LOOSE) {
         // 崩れた土は、下の地層の色が少しまざる
@@ -466,8 +521,20 @@ export function createSands(
         const under = d < tr.sandD[k] ? 1 : d < tr.sandD[k] + tr.dirtD[k] ? 2 : 3;
         if (L[k] < 0.25 && under > 1) tmpC.lerp(MAT_COL[under], 0.5 - L[k] * 2);
       }
-      const nv = ((i * 73856093) ^ (j * 19349663)) >>> 0;
-      const jit = 0.95 + ((nv % 1000) / 1000) * 0.1;
+      const x = cellX(i), z = cellX(j);
+      if (m === MAT.ROCK) {
+        // 岩に見える鉱脈
+        const o = oreAt(x, y - 0.15, z);
+        if (o) tmpC.lerp(ORE_COL[o], o === ORE.IRON ? 0.55 : 0.75);
+        else if (mountW(x, z) > 0.2) tmpC.offsetHSL(0, -0.03, (fbm(x * 0.3, y * 0.6 + z * 0.3, 2) - 0.5) * 0.12);
+      } else if (m === MAT.CLAY && canyonW(x, z) > 0.1) {
+        // 赤い谷の地層のしま
+        tmpC.offsetHSL(0, 0, Math.sin(y * 2.6 + fbm(x * 0.05, z * 0.05, 2) * 4) * 0.05);
+      }
+      if ((m === MAT.SAND || m === MAT.DIRT) && tr.h0[k] - y < 0.18 && Math.hypot(x - OASIS.x, z - OASIS.z) < OASIS.r * 2.4 + 16) {
+        const gr = greenAt(x, z);
+        if (gr > 0.02) tmpC.lerp(GRASS, gr * 0.85 * (0.75 + ((nv >> 10) % 100) / 400));
+      }
       if (y < WATER + 0.5) tmpC.lerp(WET, clamp((WATER + 0.5 - y) * 1.2, 0, 0.75));
       c.col[v] = tmpC.r * ao * jit; c.col[v + 1] = tmpC.g * ao * jit; c.col[v + 2] = tmpC.b * ao * jit;
     }
@@ -487,21 +554,16 @@ export function createSands(
       const v = (jj * ni + ii) * 3;
       pos[v] = cellX(i0 + ii); pos[v + 2] = cellX(j0 + jj);
     }
-    const idx: number[] = [];
-    for (let jj = 0; jj < nj - 1; jj++) for (let ii = 0; ii < ni - 1; ii++) {
-      const a = jj * ni + ii, b = a + 1, c = a + ni, d = c + 1;
-      idx.push(a, c, b, b, c, d);
-    }
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute("normal", new THREE.BufferAttribute(nor, 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute("color", new THREE.BufferAttribute(col, 3).setUsage(THREE.DynamicDrawUsage));
-    g.setIndex(idx);
+    g.setIndex(lodIndex(ni, nj, 1));
     const mesh = new THREE.Mesh(g, gMat);
     mesh.receiveShadow = true;
     mesh.castShadow = true;
     scene.add(mesh);
-    const c: Chunk = { mesh, i0, j0, ni, nj, pos, nor, col };
+    const c: Chunk = { mesh, i0, j0, ni, nj, pos, nor, col, lod: 1, cx: (cellX(i0) + cellX(i0 + ni - 1)) / 2, cz: (cellX(j0) + cellX(j0 + nj - 1)) / 2 };
     fillChunk(c);
     chunks.push(c);
   }
@@ -577,7 +639,7 @@ export function createSands(
   waterMat.envMap = env;
 
   // ---- 置き物 ----
-  type Deco = { obj: THREE.Object3D | null; inst: THREE.InstancedMesh | null; i: number; x: number; z: number; s: number; ry: number; sink: number; chunk: number };
+  type Deco = { obj: THREE.Object3D | null; inst: THREE.InstancedMesh | null; i: number; x: number; z: number; s: number; ry: number; sink: number; chunk: number; hidden?: boolean };
   const decos: Deco[] = [];
   const chunkOf = (x: number, z: number) => {
     const i = clamp(Math.floor((x + HALF) / CELL / CH), 0, NC - 1), j = clamp(Math.floor((z + HALF) / CELL / CH), 0, NC - 1);
@@ -588,7 +650,8 @@ export function createSands(
     const y = heightAt(d.x, d.z) - d.sink;
     if (d.inst) {
       dq.setFromAxisAngle(up, d.ry);
-      dm.compose(dv.set(d.x, y, d.z), dq, ds.set(d.s, d.s, d.s));
+      const sc = d.hidden ? 0 : d.s;
+      dm.compose(dv.set(d.x, y, d.z), dq, ds.set(sc, sc, sc));
       d.inst.setMatrixAt(d.i, dm);
       d.inst.instanceMatrix.needsUpdate = true;
     } else if (d.obj) {
@@ -633,46 +696,88 @@ export function createSands(
       new THREE.SphereGeometry(0.15, 8, 6).translate(-0.68, 2.65, 0),
     ].map((g) => g.toNonIndexed());
     for (const p of parts) p.deleteAttribute("uv");
-    instanced(mergeGeometries(parts)!, new THREE.MeshStandardMaterial({ color: 0x4f7a3a, roughness: 0.8 }), Math.round(70 * dens), 0.7, 1.3, 0.2);
+    instanced(mergeGeometries(parts)!, new THREE.MeshStandardMaterial({ color: 0x4f7a3a, roughness: 0.8 }), Math.round(200 * dens), 0.7, 1.3, 0.2);
   }
   // 枯れた草むら
-  instanced(new THREE.IcosahedronGeometry(0.5, 1).scale(1, 0.55, 1), new THREE.MeshStandardMaterial({ color: 0x9a7f4f, roughness: 1, flatShading: true }), Math.round(220 * dens), 0.6, 1.4, 0.1);
+  instanced(new THREE.IcosahedronGeometry(0.5, 1).scale(1, 0.55, 1), new THREE.MeshStandardMaterial({ color: 0x9a7f4f, roughness: 1, flatShading: true }), Math.round(600 * dens), 0.6, 1.4, 0.1);
   // 小石
-  instanced(new THREE.DodecahedronGeometry(0.4, 0).scale(1, 0.6, 1.2), new THREE.MeshStandardMaterial({ color: 0x8e8273, roughness: 0.9, flatShading: true }), Math.round(160 * dens), 0.4, 1.6, 0.12);
-  // オアシスのヤシ
+  instanced(new THREE.DodecahedronGeometry(0.4, 0).scale(1, 0.6, 1.2), new THREE.MeshStandardMaterial({ color: 0x8e8273, roughness: 0.9, flatShading: true }), Math.round(420 * dens), 0.4, 1.6, 0.12);
+  // 岩山の大岩
+  const whereR = (rr: () => number, ok: (x: number, z: number) => boolean) => () => {
+    for (let t = 0; t < 80; t++) {
+      const x = (rr() * 2 - 1) * (HALF - 6), z = (rr() * 2 - 1) * (HALF - 6);
+      if (mesaAt(x, z) || Math.hypot(x - SPAWN[0], z - SPAWN[1]) < 10 || heightAt(x, z) < WATER + 0.6 || !ok(x, z)) continue;
+      return [x, z] as const;
+    }
+    return null;
+  };
+  const where = (ok: (x: number, z: number) => boolean) => whereR(r, ok);
+  instanced(new THREE.DodecahedronGeometry(1, 1).scale(1.2, 0.8, 1), new THREE.MeshStandardMaterial({ color: 0x8b847a, roughness: 0.95, flatShading: true }), Math.round(160 * dens), 0.6, 2.2, 0.4, where((x, z) => mountW(x, z) > 0.3));
+  // オアシスのまわりの草
+  instanced(new THREE.ConeGeometry(0.22, 0.7, 5).translate(0, 0.35, 0), new THREE.MeshStandardMaterial({ color: 0x7f9d45, roughness: 0.9, flatShading: true }), Math.round(900 * dens), 0.6, 1.4, 0.05, where((x, z) => greenAt(x, z) > 0.3 + r() * 0.4));
+
+  // ---- 切れる木(ヤシ・アカシア・枯れ木)----
+  type Tree = { id: number; kind: number; d: Deco; h: number; wood: number; chopped: boolean };
+  const trees: Tree[] = [];
   {
-    const trunkM = new THREE.MeshStandardMaterial({ color: 0x8a6a45, roughness: 0.95 });
-    const leafM = new THREE.MeshStandardMaterial({ color: 0x3f8a3a, roughness: 0.75, side: THREE.DoubleSide });
-    const leafGeo = new THREE.PlaneGeometry(0.7, 3.2, 1, 6);
+    // 木の場所は画質で変わらないように、別の乱数で決める(切った木を保存するため)
+    const rt = rng(4242);
+    const paint = (g: THREE.BufferGeometry, c: number) => {
+      const n = g.toNonIndexed();
+      n.deleteAttribute("uv");
+      const col = new THREE.Color(c), arr = new Float32Array(n.attributes.position.count * 3);
+      for (let i = 0; i < arr.length; i += 3) { arr[i] = col.r; arr[i + 1] = col.g; arr[i + 2] = col.b; }
+      n.setAttribute("color", new THREE.BufferAttribute(arr, 3));
+      return n;
+    };
+    const leaf = new THREE.PlaneGeometry(0.7, 3.2, 1, 6);
     {
-      const p = leafGeo.attributes.position as THREE.BufferAttribute;
+      const p = leaf.attributes.position as THREE.BufferAttribute;
       for (let i = 0; i < p.count; i++) { const y = p.getY(i) + 1.6; p.setXYZ(i, p.getX(i) * (1 - y / 3.6), -0.15 * y * y, y); }
-      leafGeo.computeVertexNormals();
+      leaf.computeVertexNormals();
     }
-    for (let n = 0; n < 16; n++) {
-      const a = (n / 16) * Math.PI * 2 + r() * 0.3, d = OASIS.r * (0.62 + r() * 0.3);
-      const x = OASIS.x + Math.cos(a) * d, z = OASIS.z + Math.sin(a) * d;
-      const palm = new THREE.Group();
-      const hgt = 6 + r() * 3, lean = (r() - 0.5) * 0.4;
-      const tr0 = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.32, hgt, 8), trunkM);
-      tr0.position.y = hgt / 2; tr0.castShadow = true;
-      const top = new THREE.Group();
-      top.position.y = hgt;
-      for (let l = 0; l < 7; l++) {
-        const lf = new THREE.Mesh(leafGeo, leafM);
-        lf.rotation.y = (l / 7) * Math.PI * 2;
-        lf.castShadow = true;
-        top.add(lf);
+    const palm = [paint(new THREE.CylinderGeometry(0.2, 0.32, 7.2, 8).translate(0, 3.6, 0), 0x8a6a45)];
+    for (let l = 0; l < 7; l++) palm.push(paint(leaf.clone().rotateY((l / 7) * Math.PI * 2).translate(0, 7.1, 0), 0x3f8a3a));
+    const acacia = [
+      paint(new THREE.CylinderGeometry(0.16, 0.26, 3.2, 7).translate(0, 1.6, 0), 0x6e5338),
+      paint(new THREE.CylinderGeometry(0.08, 0.12, 1.6, 6).rotateZ(0.7).translate(-0.5, 3.2, 0), 0x6e5338),
+      paint(new THREE.CylinderGeometry(0.08, 0.12, 1.6, 6).rotateZ(-0.6).translate(0.5, 3.3, 0.2), 0x6e5338),
+      paint(new THREE.IcosahedronGeometry(1.6, 1).scale(1.3, 0.32, 1.1).translate(-0.9, 3.9, 0), 0x5f8236),
+      paint(new THREE.IcosahedronGeometry(1.5, 1).scale(1.2, 0.3, 1.2).translate(1, 4.05, 0.3), 0x66893a),
+      paint(new THREE.IcosahedronGeometry(1.2, 1).scale(1.2, 0.3, 1.1).translate(0, 4.35, -0.4), 0x58793a),
+    ];
+    const dead = [
+      paint(new THREE.CylinderGeometry(0.1, 0.2, 2.8, 6).translate(0, 1.4, 0), 0x7a6650),
+      paint(new THREE.CylinderGeometry(0.05, 0.08, 1.2, 5).rotateZ(0.8).translate(-0.4, 2.2, 0), 0x7a6650),
+      paint(new THREE.CylinderGeometry(0.05, 0.08, 1.0, 5).rotateZ(-0.9).translate(0.35, 1.8, 0.1), 0x7a6650),
+      paint(new THREE.CylinderGeometry(0.04, 0.06, 0.9, 5).rotateX(0.8).translate(0, 2.5, 0.3), 0x7a6650),
+    ];
+    const treeMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, side: THREE.DoubleSide });
+    const kinds = [
+      { geo: mergeGeometries(palm)!, n: 30, h: 7.5, wood: 4, at: () => {
+        const a = rt() * Math.PI * 2, d = OASIS.r * (0.62 + rt() * 0.45);
+        return [OASIS.x + Math.cos(a) * d, OASIS.z + Math.sin(a) * d] as const;
+      } },
+      { geo: mergeGeometries(acacia)!, n: 70, h: 4.4, wood: 5, at: whereR(rt, (x, z) => greenAt(x, z) > 0.35 && Math.hypot(x - OASIS.x, z - OASIS.z) > OASIS.r * 0.9) },
+      { geo: mergeGeometries(dead)!, n: 50, h: 2.8, wood: 2, at: whereR(rt, (x, z) => greenAt(x, z) < 0.1 && mountW(x, z) < 0.3) },
+    ];
+    let id = 0;
+    kinds.forEach((k, kind) => {
+      const im = new THREE.InstancedMesh(k.geo, treeMat, k.n);
+      im.castShadow = true; im.receiveShadow = true;
+      let n = 0;
+      for (let i = 0; i < k.n; i++) {
+        const p = k.at();
+        if (!p) continue;
+        const sc = 0.8 + rt() * 0.45;
+        const d: Deco = { obj: null, inst: im, i: n++, x: p[0], z: p[1], s: sc, ry: rt() * Math.PI * 2, sink: 0.25, chunk: chunkOf(p[0], p[1]) };
+        decos.push(d);
+        placeDeco(d);
+        trees.push({ id: id++, kind, d, h: k.h * sc, wood: k.wood, chopped: false });
       }
-      const holder = new THREE.Group();
-      holder.add(tr0, top);
-      holder.rotation.z = lean;
-      palm.add(holder);
-      scene.add(palm);
-      const dd: Deco = { obj: palm, inst: null, i: 0, x, z, s: 1, ry: 0, sink: 0.2, chunk: chunkOf(x, z) };
-      decos.push(dd);
-      placeDeco(dd);
-    }
+      im.count = n;
+      scene.add(im);
+    });
   }
   // キャンプ(はじまりの場所)
   const lanternMat = new THREE.MeshStandardMaterial({ color: 0xffe0a0, emissive: 0xffb050, emissiveIntensity: 0.3 });
@@ -749,6 +854,186 @@ export function createSands(
   });
   const isOpen = (o: TObj) => heightAt(o.t.x, o.t.z) < o.t.y + 0.12;
 
+  // ---- 置いたブロック ----
+  const blocks = new Blocks();
+  /** 地面に乗っているブロック(その下の土は崩れない) */
+  const held = new Set<Block>();
+  const blockGeo = new RoundedBoxGeometry(1, 1, 1, 2, 0.035).translate(0.5, 0.5, 0.5);
+  const css = (c: THREE.Color, k: number) => `rgb(${clamp(c.r * k * 255, 0, 255) | 0},${clamp(c.g * k * 255, 0, 255) | 0},${clamp(c.b * k * 255, 0, 255) | 0})`;
+  /** ブロックの模様(この世界だけの絵。なめらかな筆で描く) */
+  const blockTex = (t: number) => {
+    const S = 128, c = document.createElement("canvas");
+    c.width = c.height = S;
+    const g = c.getContext("2d")!;
+    const rr = rng(31 + t * 17);
+    const base = new THREE.Color(BLOCKS[t].color);
+    const speck = (n: number, sz: number, lo: number, hi: number, a = 0.45) => {
+      g.globalAlpha = a;
+      for (let i = 0; i < n; i++) {
+        g.fillStyle = css(base, lerp(lo, hi, rr()));
+        g.beginPath(); g.arc(rr() * S, rr() * S, sz * (0.4 + rr()), 0, Math.PI * 2); g.fill();
+      }
+      g.globalAlpha = 1;
+    };
+    g.fillStyle = css(base, 1); g.fillRect(0, 0, S, S);
+    switch (BLOCKS[t].item) {
+      case "sandstone":
+        for (let y = 0; y < S; y += 2) { g.fillStyle = css(base, 0.92 + Math.sin(y * 0.19 + Math.sin(y * 0.05) * 3) * 0.06 + (rr() - 0.5) * 0.03); g.fillRect(0, y, S, 2); }
+        speck(240, 1.3, 0.85, 1.12);
+        break;
+      case "brick": {
+        g.fillStyle = "#d8c6a8"; g.fillRect(0, 0, S, S);
+        const rh = S / 4, bw = S / 2;
+        for (let row = 0; row < 4; row++) for (let col = -1; col < 3; col++) {
+          const x = col * bw + (row % 2 ? bw / 2 : 0);
+          g.fillStyle = css(base, 0.85 + rr() * 0.25);
+          g.beginPath(); g.roundRect(x + 3, row * rh + 3, bw - 6, rh - 6, 4); g.fill();
+        }
+        speck(160, 1.2, 0.7, 1.1, 0.35);
+        break;
+      }
+      case "stoneblock":
+        g.fillStyle = css(base, 0.6); g.fillRect(0, 0, S, S);
+        for (const [x, y, w, h] of [[0, 0, 70, 58], [70, 0, 58, 58], [0, 58, 52, 70], [52, 58, 76, 70]]) {
+          const gr = g.createLinearGradient(x, y, x + w, y + h);
+          const k = 0.9 + rr() * 0.2;
+          gr.addColorStop(0, css(base, k * 1.12)); gr.addColorStop(1, css(base, k * 0.9));
+          g.fillStyle = gr; g.beginPath(); g.roundRect(x + 3, y + 3, w - 6, h - 6, 6); g.fill();
+        }
+        speck(200, 1.4, 0.75, 1.15, 0.4);
+        break;
+      case "plank":
+        for (let b = 0; b < 4; b++) {
+          const y = b * (S / 4);
+          g.fillStyle = css(base, 0.88 + rr() * 0.22); g.fillRect(0, y, S, S / 4);
+          g.strokeStyle = css(base, 0.72); g.lineWidth = 1;
+          for (let l = 0; l < 5; l++) {
+            const yy = y + 4 + rr() * (S / 4 - 8), ph = rr() * 6;
+            g.beginPath();
+            for (let x = 0; x <= S; x += 8) g.lineTo(x, yy + Math.sin(x * 0.05 + ph) * 1.6);
+            g.stroke();
+          }
+          g.fillStyle = css(base, 0.55); g.fillRect(0, y, S, 2);
+          g.fillStyle = "#4a3a2a"; g.beginPath(); g.arc(10, y + S / 8, 2, 0, Math.PI * 2); g.arc(S - 10, y + S / 8, 2, 0, Math.PI * 2); g.fill();
+        }
+        break;
+      case "glass":
+        g.clearRect(0, 0, S, S);
+        g.fillStyle = "rgba(210,240,245,0.18)"; g.fillRect(0, 0, S, S);
+        g.strokeStyle = "rgba(235,250,252,0.9)"; g.lineWidth = 6; g.strokeRect(3, 3, S - 6, S - 6);
+        g.strokeStyle = "rgba(255,255,255,0.55)"; g.lineWidth = 4;
+        g.beginPath(); g.moveTo(26, 96); g.lineTo(70, 30); g.moveTo(44, 104); g.lineTo(82, 46); g.stroke();
+        break;
+      case "goldblock": {
+        const gr = g.createRadialGradient(S * 0.35, S * 0.3, 4, S / 2, S / 2, S * 0.75);
+        gr.addColorStop(0, css(base, 1.25)); gr.addColorStop(1, css(base, 0.78));
+        g.fillStyle = gr; g.fillRect(0, 0, S, S);
+        g.strokeStyle = css(base, 1.3); g.lineWidth = 5; g.strokeRect(9, 9, S - 18, S - 18);
+        speck(60, 1.6, 1.1, 1.35, 0.5);
+        break;
+      }
+      case "lamp": {
+        g.fillStyle = "#6f7f86"; g.fillRect(0, 0, S, S);
+        const gr = g.createRadialGradient(S / 2, S / 2, 6, S / 2, S / 2, S * 0.48);
+        gr.addColorStop(0, "#ffffff"); gr.addColorStop(0.5, css(base, 1.1)); gr.addColorStop(1, css(base, 0.6));
+        g.fillStyle = gr; g.beginPath(); g.roundRect(12, 12, S - 24, S - 24, 10); g.fill();
+        g.strokeStyle = "rgba(255,255,255,0.6)"; g.lineWidth = 2;
+        g.beginPath(); g.moveTo(S / 2, 16); g.lineTo(S - 16, S / 2); g.lineTo(S / 2, S - 16); g.lineTo(16, S / 2); g.closePath(); g.stroke();
+        break;
+      }
+      default: // 土ブロック
+        speck(420, 1.6, 0.7, 1.25, 0.5);
+        speck(30, 3, 1.1, 1.4, 0.6);
+    }
+    if (BLOCKS[t].item !== "glass") { g.strokeStyle = "rgba(0,0,0,0.16)"; g.lineWidth = 4; g.strokeRect(2, 2, S - 4, S - 4); }
+    const tx = new THREE.CanvasTexture(c);
+    tx.colorSpace = THREE.SRGBColorSpace;
+    tx.anisotropy = gfx.anisotropy;
+    return tx;
+  };
+  const lampMats: THREE.MeshStandardMaterial[] = [];
+  type BRender = { parts: { geo: THREE.BufferGeometry; mat: THREE.Material; shadow: boolean }[]; meshes: THREE.InstancedMesh[]; cap: number };
+  const brs: BRender[] = BLOCKS.map((def, t) => {
+    if (def.item === "torch") {
+      return {
+        parts: [
+          { geo: new THREE.CylinderGeometry(0.05, 0.065, 0.62, 8).translate(0.5, 0.31, 0.5), mat: new THREE.MeshStandardMaterial({ color: 0x6b4a2c, roughness: 0.9 }), shadow: true },
+          { geo: new THREE.SphereGeometry(0.1, 12, 10).scale(1, 1.7, 1).translate(0.5, 0.72, 0.5), mat: new THREE.MeshBasicMaterial({ color: new THREE.Color(2.6, 1.5, 0.5) }), shadow: false },
+        ],
+        meshes: [], cap: 0,
+      };
+    }
+    const map = blockTex(t);
+    let mat: THREE.Material;
+    if (def.item === "glass") mat = new THREE.MeshStandardMaterial({ map, transparent: true, roughness: 0.05, metalness: 0, depthWrite: false });
+    else if (def.item === "goldblock") mat = new THREE.MeshStandardMaterial({ map, roughness: 0.28, metalness: 0.85 });
+    else if (def.item === "lamp") {
+      const m = new THREE.MeshStandardMaterial({ map, emissive: 0xffffff, emissiveMap: map, emissiveIntensity: 0.5, roughness: 0.3 });
+      lampMats.push(m);
+      mat = m;
+    } else mat = new THREE.MeshStandardMaterial({ map, roughness: def.item === "plank" ? 0.75 : 0.9 });
+    return { parts: [{ geo: blockGeo, mat, shadow: def.item !== "glass" }], meshes: [], cap: 0 };
+  });
+  const envMats = brs.flatMap((b) => b.parts.map((p) => p.mat)).filter((m): m is THREE.MeshStandardMaterial => m instanceof THREE.MeshStandardMaterial);
+  const growBlocks = (br: BRender, n: number) => {
+    if (n <= br.cap) return;
+    let cap = Math.max(16, br.cap);
+    while (cap < n) cap *= 2;
+    for (const m of br.meshes) { scene.remove(m); m.dispose(); }
+    br.meshes = br.parts.map((pt) => {
+      const im = new THREE.InstancedMesh(pt.geo, pt.mat, cap);
+      im.castShadow = pt.shadow; im.receiveShadow = true;
+      im.count = 0;
+      scene.add(im);
+      return im;
+    });
+    br.cap = cap;
+  };
+  let blocksVer = -1;
+  let lightBlocks: Block[] = [];
+  const bm = new THREE.Matrix4();
+  const syncBlocks = () => {
+    if (blocks.version === blocksVer) return;
+    blocksVer = blocks.version;
+    const lists = BLOCKS.map(() => [] as Block[]);
+    for (const b of blocks.all()) lists[b.t].push(b);
+    lightBlocks = lists.flatMap((l, t) => (BLOCKS[t].light > 0 ? l : []));
+    lists.forEach((l, t) => {
+      const br = brs[t];
+      growBlocks(br, l.length);
+      for (const m of br.meshes) {
+        l.forEach((b, i) => { bm.makeTranslation(b.ix, blockY(b), b.iz); m.setMatrixAt(i, bm); });
+        m.count = l.length;
+        m.visible = l.length > 0;
+        m.instanceMatrix.needsUpdate = true;
+        if (l.length) m.computeBoundingSphere();
+      }
+    });
+  };
+  /** 足もとの地面のいちばん高いところ */
+  const groundHi = (ix: number, iz: number) => {
+    let hi = -Infinity;
+    for (let a = 0; a <= 2; a++) for (let b = 0; b <= 2; b++) hi = Math.max(hi, heightAt(ix + 0.05 + a * 0.45, iz + 0.05 + b * 0.45));
+    return hi;
+  };
+  const holdB = (b: Block) => {
+    if (blockY(b) > groundHi(b.ix, b.iz) + 0.3) return;
+    tr.hold(b.ix, b.iz, b.ix + 1, b.iz + 1, 1);
+    held.add(b);
+  };
+  const unholdB = (b: Block) => { if (held.delete(b)) tr.hold(b.ix, b.iz, b.ix + 1, b.iz + 1, -1); };
+  const solidAt = (x: number, y: number, z: number) => {
+    if (!blocks.count) return false;
+    const b = blocks.at(x, y, z);
+    return !!b && BLOCKS[b.t].solid;
+  };
+  // たいまつとランプの光(近いものから順に、いくつかだけ灯す)
+  const blockLights = Array.from({ length: 4 }, () => {
+    const l = new THREE.PointLight(0xffa850, 0, 16, 1.5);
+    scene.add(l);
+    return l;
+  });
+
   // ---- 狙う場所の印 ----
   const RING = 48;
   const ringGeo = new THREE.BufferGeometry();
@@ -761,6 +1046,12 @@ export function createSands(
   const dot = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, fog: false }));
   dot.renderOrder = 10;
   scene.add(dot);
+  const ghostMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthTest: false, fog: false });
+  const ghost = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1.03, 1.03, 1.03)), ghostMat);
+  ghost.renderOrder = 10;
+  ghost.frustumCulled = false;
+  ghost.visible = false;
+  scene.add(ghost);
 
   // ---- 砂粒 ----
   let grains = new Grains(GRAINS[gfx.level].max);
@@ -773,7 +1064,7 @@ export function createSands(
   let player: PlayerState = newPlayer(SPAWN[0], heightAt(...SPAWN), SPAWN[1]);
 
   // ---- ミニマップ ----
-  const MAPN = 192;
+  const MAPN = 256;
   const mapImg = document.createElement("canvas");
   mapImg.width = mapImg.height = MAPN;
   const drawMapImg = () => {
@@ -806,13 +1097,24 @@ export function createSands(
   const edge = edges();
   let started = false, done = false, playTime = 0, clock = 0, dayT = 0.32;
   let toast: string | null = null, toastT = 0, toastKey = "", toastCool = 0;
-  let prevJump = false, size = 1, bag = 0, mode: Hud["mode"] = null, signal = 0, beepT = 0, crunchT = 0, terrainChanged = false;
-  let mouseDig = false, mousePile = false;
+  let prevJump = false, size = 1, mode: Hud["mode"] = null, signal = 0, beepT = 0, crunchT = 0, terrainChanged = false;
+  let mouseDig = false, mousePile = false, menuOpen = false;
+  let stock: Stock = {}, slot = 0, fp = false, upShovel = false, upBag = false, progress = 0, placeCool = 0;
+  let progKey: unknown = null;
+  const oreAcc = [0, 0, 0, 0];
+  const ORE_ITEM: ItemId[] = ["stone", "iron", "gold", "crystal"];
+  const ORE_VOL = 0.5; // これだけ岩を掘ると鉱石が1つ
+  const TREE_NAME = ["ヤシの木", "アカシアの木", "枯れ木"];
   const found = () => tobjs.filter((o) => o.got).length;
   const level = () => Math.min(8, Math.floor(found() / 3));
-  const cap = () => 8 + level() * 3;
-  const volRate = () => 2.1 + level() * 0.45;
-  let aim: { x: number; z: number; ok: boolean } | null = null;
+  const cap = () => 8 + level() * 3 + (upBag ? 10 : 0);
+  const volRate = () => (2.1 + level() * 0.45) * (upShovel ? 1.7 : 1);
+  type Aim =
+    | { kind: "ground"; x: number; y: number; z: number }
+    | { kind: "block"; x: number; y: number; z: number; b: Block; n: [number, number, number] }
+    | { kind: "tree"; x: number; y: number; z: number; tree: Tree };
+  let aim: Aim | null = null;
+  let nearTrees: Tree[] = [];
 
   const say = (text: string, t = 2.6, key = text) => {
     if (key === toastKey && toastCool > 0) return;
@@ -824,7 +1126,7 @@ export function createSands(
   const locked = () => document.pointerLockElement === cv;
   const onDown = (e: PointerEvent) => {
     if (e.pointerType === "mouse") {
-      if (!started) return;
+      if (!started || menuOpen) return;
       if (!locked()) {
         try { const p = cv.requestPointerLock() as unknown as Promise<void> | undefined; p?.catch?.(() => {}); } catch { /* 使えない環境ではドラッグで視点を動かす */ }
         // 視点を固定できない環境でも掘れるように、押している間は掘る/盛る
@@ -837,7 +1139,7 @@ export function createSands(
     try { cv.setPointerCapture(e.pointerId); } catch { /* 何もしない */ }
   };
   const onDocDown = (e: MouseEvent) => {
-    if (!locked()) return;
+    if (!locked() || menuOpen) return;
     if (e.button === 0) mouseDig = true;
     if (e.button === 2) mousePile = true;
   };
@@ -858,7 +1160,12 @@ export function createSands(
     drags.delete(e.pointerId);
     if (e.pointerType === "mouse" && !locked()) { mouseDig = false; mousePile = false; }
   };
-  const onWheel = (e: WheelEvent) => { e.preventDefault(); camDist = clamp(camDist * (1 + Math.sign(e.deltaY) * 0.1), 3, 16); };
+  const onWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    // 視点を固定しているときは持ち物の切りかえ、そうでなければカメラの距離
+    if (locked() || fp) setSlot(slot + Math.sign(e.deltaY));
+    else camDist = clamp(camDist * (1 + Math.sign(e.deltaY) * 0.1), 3, 16);
+  };
   const onCtx = (e: Event) => e.preventDefault();
   cv.addEventListener("pointerdown", onDown);
   cv.addEventListener("pointermove", onMove);
@@ -872,7 +1179,7 @@ export function createSands(
   document.addEventListener("pointerlockchange", onLockChange);
   function look(dx: number, dy: number) {
     camYaw += dx * 0.01;
-    camPitch = clamp(camPitch + dy * 0.01, -0.3, 1.35);
+    camPitch = clamp(camPitch + dy * 0.01, fp ? -1.35 : -0.3, fp ? 1.45 : 1.35);
     lastLook = clock;
   }
 
@@ -889,10 +1196,16 @@ export function createSands(
   resize();
 
   const save = () => {
+    const st: Stock = {};
+    for (const [k, v] of Object.entries(stock)) if (v && v > 1e-4) st[k as ItemId] = Math.round(v * 100) / 100;
     const s: Save = {
       found: tobjs.filter((o) => o.got).map((o) => o.t.id), time: Math.round(playTime * 10) / 10,
-      bag: Math.round(bag * 100) / 100, pos: [Math.round(player.x * 10) / 10, Math.round(player.z * 10) / 10],
+      pos: [Math.round(player.x * 10) / 10, Math.round(player.z * 10) / 10],
+      stock: st,
+      chopped: trees.filter((t) => t.chopped).map((t) => t.id),
+      up: { shovel: upShovel, bag: upBag },
     };
+    if (blocks.count) s.blocks = blocks.encode();
     if (terrainChanged || lastTerrain) {
       if (terrainChanged) { lastTerrain = tr.encode(); terrainChanged = false; }
       s.terrain = lastTerrain;
@@ -908,17 +1221,25 @@ export function createSands(
     return { clock: `${hh}:${String(mm).padStart(2, "0")}`, part };
   };
 
+  const aimInfo = (): Hud["aim"] => {
+    if (!aim || !started) return null;
+    if (aim.kind === "block") return { what: ITEM_NAME[BLOCKS[aim.b.t].item], depth: 0 };
+    if (aim.kind === "tree") return { what: TREE_NAME[aim.tree.kind], depth: 0 };
+    const k = tr.idx(aim.x, aim.z), m = tr.mat(k);
+    let what: string = MAT_NAME[m];
+    if (m === MAT.ROCK) {
+      const o = oreAt(aim.x, tr.h[k] - 0.15, aim.z);
+      if (o) what = `${ORE_NAME[o]}の鉱脈`;
+    }
+    return { what, depth: Math.max(0, Math.round((tr.h0[k] - tr.h[k]) * 10) / 10) };
+  };
   const emit = () => {
     const pd = partOfDay();
-    let a: Hud["aim"] = null;
-    if (aim && started) {
-      const k = tr.idx(aim.x, aim.z);
-      a = { mat: MAT_NAME[tr.mat(k)], depth: Math.max(0, Math.round((tr.h0[k] - tr.h[k]) * 10) / 10), ok: aim.ok };
-    }
     onHud({
       started, found: found(), total: tobjs.length, time: playTime, clock: pd.clock, part: pd.part,
-      bag, cap: cap(), level: level(), size, signal, aim: a, toast, done, swimming: player.swimming, mode,
+      bag: soilOf(stock), cap: cap(), level: level(), size, signal, aim: aimInfo(), toast, done, swimming: player.swimming, mode,
       foundIds: tobjs.filter((o) => o.got).map((o) => o.t.id),
+      slot, stock: { ...stock }, fp, progress, ironShovel: upShovel, bigBag: upBag, blocks: blocks.count,
     });
   };
 
@@ -931,9 +1252,18 @@ export function createSands(
     g.save();
     g.beginPath(); g.arc(W / 2, W / 2, W / 2 - 2, 0, Math.PI * 2); g.clip();
     g.fillStyle = "#c9a46a"; g.fillRect(0, 0, W, W);
-    const R = 55, k = W / (R * 2), px = MAPN / SIZE;
+    const R = 64, k = W / (R * 2), px = MAPN / SIZE;
     g.imageSmoothingEnabled = true;
     g.drawImage(mapImg, (player.x - R + HALF) * px, (player.z - R + HALF) * px, R * 2 * px, R * 2 * px, 0, 0, W, W);
+    // 建てたもの
+    if (blocks.count) {
+      g.fillStyle = "rgba(90,60,40,0.85)";
+      for (const b of blocks.all()) {
+        const x = (b.ix - player.x) * k + W / 2, z = (b.iz - player.z) * k + W / 2;
+        if (x < -2 || z < -2 || x > W || z > W) continue;
+        g.fillRect(x, z, Math.max(1.5, k), Math.max(1.5, k));
+      }
+    }
     // キャンプ
     const cx = (SPAWN[0] - player.x) * k + W / 2, cz = (SPAWN[1] - player.z) * k + W / 2;
     g.fillStyle = "#c2410c"; g.fillRect(cx - 3, cz - 3, 6, 6);
@@ -963,12 +1293,35 @@ export function createSands(
     }
   };
 
+  let lastRegion = "";
+  const nearestRegion = (lim: number) => {
+    let best = "", bd = lim;
+    for (const g of REGIONS) { const d = Math.hypot(g.x - player.x, g.z - player.z); if (d < bd) { bd = d; best = g.name; } }
+    return best;
+  };
+  const checkRegion = (silent: boolean) => {
+    if (lastRegion) {
+      const g = REGIONS.find((q) => q.name === lastRegion);
+      if (g && Math.hypot(g.x - player.x, g.z - player.z) > 58) lastRegion = "";
+    }
+    if (lastRegion) return;
+    const n = nearestRegion(42);
+    if (!n) return;
+    lastRegion = n;
+    if (!silent) say(n, 2.6, "rg" + n);
+  };
+
   const start = (sv: Save | null) => {
     sound.init();
     sound.ctx?.resume().catch(() => {});
     tr.reset();
+    blocks.clear();
+    held.clear();
     lastTerrain = "";
     if (sv?.terrain && tr.decode(sv.terrain)) lastTerrain = sv.terrain;
+    if (sv?.blocks) for (const b of blocks.decode(sv.blocks)) holdB(b);
+    const chopped = new Set(sv?.chopped ?? []);
+    for (const t of trees) { t.chopped = chopped.has(t.id); t.d.hidden = t.chopped; }
     refreshDirty();
     drawMapImg();
     for (const d of decos) placeDeco(d);
@@ -976,30 +1329,48 @@ export function createSands(
     tobjs.forEach((o) => { o.got = ids.has(o.t.id); o.g.visible = !o.got; });
     refreshTreasures();
     playTime = sv?.time ?? 0;
-    bag = clamp(sv?.bag ?? 0, 0, cap());
+    upShovel = !!sv?.up?.shovel; upBag = !!sv?.up?.bag;
+    stock = {};
+    if (sv?.stock) for (const [k, v] of Object.entries(sv.stock)) if (k in ITEM_NAME && typeof v === "number" && v > 0 && Number.isFinite(v)) stock[k as ItemId] = v;
+    if (!sv) stock = { torch: 4, plank: 8 };
+    const oldBag = (sv as { bag?: number } | null)?.bag;
+    if (typeof oldBag === "number" && oldBag > 0) stock.sand = (stock.sand ?? 0) + oldBag;
+    oreAcc.fill(0);
+    progress = 0; progKey = null;
     done = tobjs.every((o) => o.got);
     const [px, pz] = sv?.pos ?? SPAWN;
     player = newPlayer(px, heightAt(px, pz), pz);
+    player.y = groundP(px, pz);
     camYaw = Math.PI * 0.15; camPitch = 0.38; camDist = 7.5; camDistNow = 7.5;
     prevJump = true;
     started = true;
     terrainChanged = false;
-    if (!sv || sv.found.length === 0) say("探知機の音が速くなるところを掘ってみよう", 4.5);
+    blocksVer = -1;
+    syncBlocks();
+    lastRegion = "";
+    checkRegion(true);
+    if (!sv || sv.found.length === 0) say("探知機の音が速くなるところを掘ってみよう。木や岩からは材料がとれる", 5);
     emit();
   };
 
-  // カメラは主人公にしっかりついていく。地面にめりこむときだけ近づける
+  // カメラは主人公にしっかりついていく。地面やブロックにめりこむときだけ近づける
   const camTarget = new THREE.Vector3();
   let camTY = 0;
   const placeCamera = (dt: number, snap = false) => {
     camTY = snap ? player.y : camTY + (player.y - camTY) * (1 - Math.exp(-dt * 12));
-    camTarget.set(player.x, camTY + 1.55, player.z);
     const cp = Math.cos(camPitch), spch = Math.sin(camPitch);
+    if (fp) {
+      const ey = player.y + (player.swimming ? 1.1 : 1.62);
+      camera.position.set(player.x, ey, player.z);
+      camera.lookAt(player.x - Math.sin(camYaw) * cp, ey - spch, player.z - Math.cos(camYaw) * cp);
+      return;
+    }
+    camTarget.set(player.x, camTY + 1.55, player.z);
     let dist = camDist;
     for (let i = 1; i <= 14; i++) {
       const t = (i / 14) * camDist;
       const x = camTarget.x + Math.sin(camYaw) * cp * t, z = camTarget.z + Math.cos(camYaw) * cp * t, y = camTarget.y + spch * t;
-      if (y < heightAt(x, z) + 0.45) { dist = Math.max(1.1, t - camDist / 14); break; }
+      if (y < heightAt(x, z) + 0.45 || solidAt(x, y, z)) { dist = Math.max(1.1, t - camDist / 14); break; }
     }
     camDistNow = snap || dist < camDistNow ? dist : camDistNow + (dist - camDistNow) * (1 - Math.exp(-dt * 3));
     const dd = camDistNow;
@@ -1009,72 +1380,211 @@ export function createSands(
     camera.lookAt(camTarget);
   };
 
-  /** 画面の真ん中が指す地面。遠すぎるときは足もとの少し前 */
+  /** 画面の真ん中が指すもの(ブロック・木・地面)。遠すぎるときは足もとの少し前の地面 */
   const dir = new THREE.Vector3();
-  const findAim = () => {
+  const findAim = (): Aim => {
     camera.getWorldDirection(dir);
     const o = camera.position;
-    let prev = 0, hit = -1;
-    for (let t = 0.5; t < 40; t += 0.35) {
-      if (o.y + dir.y * t < heightAt(o.x + dir.x * t, o.z + dir.z * t)) { hit = t; break; }
-      prev = t;
-    }
-    if (hit > 0) {
-      let a = prev, b = hit;
-      for (let i = 0; i < 7; i++) {
-        const m = (a + b) / 2;
-        if (o.y + dir.y * m < heightAt(o.x + dir.x * m, o.z + dir.z * m)) b = m; else a = m;
+    const ex = player.x, ey = player.y + 1.3, ez = player.z;
+    const maxT = (fp ? 0 : camDistNow) + REACH + 1.5;
+    const STEP = 0.06;
+    let px = o.x, py = o.y, pz = o.z;
+    for (let t = STEP; t <= maxT; t += STEP) {
+      const x = o.x + dir.x * t, y = o.y + dir.y * t, z = o.z + dir.z * t;
+      const b = blocks.count ? blocks.at(x, y, z) : null;
+      if (b) {
+        if (Math.hypot(x - ex, y - ey, z - ez) > REACH + 0.6) break;
+        // どの面から入ったか(いちばん最近こえた面)
+        const y0 = blockY(b);
+        let best = Infinity, n: [number, number, number] = [0, 1, 0];
+        const face = (cross: boolean, d: number, comp: number, nn: [number, number, number]) => {
+          if (!cross) return;
+          const tt = d / Math.max(1e-6, Math.abs(comp));
+          if (tt < best) { best = tt; n = nn; }
+        };
+        face(py >= y0 + 1, Math.abs(y - (y0 + 1)), dir.y, [0, 1, 0]);
+        face(py < y0, Math.abs(y - y0), dir.y, [0, -1, 0]);
+        face(px < b.ix, Math.abs(x - b.ix), dir.x, [-1, 0, 0]);
+        face(px >= b.ix + 1, Math.abs(x - b.ix - 1), dir.x, [1, 0, 0]);
+        face(pz < b.iz, Math.abs(z - b.iz), dir.z, [0, 0, -1]);
+        face(pz >= b.iz + 1, Math.abs(z - b.iz - 1), dir.z, [0, 0, 1]);
+        return { kind: "block", x, y, z, b, n };
       }
-      const x = o.x + dir.x * b, z = o.z + dir.z * b;
-      const hd = Math.hypot(x - player.x, z - player.z), vd = Math.abs(heightAt(x, z) - player.y);
-      if (hd <= REACH && vd < 5.5 && hd > 0.6) return { x, z, ok: true };
+      for (const tree of nearTrees) {
+        if (tree.chopped) continue;
+        const dx = x - tree.d.x, dz = z - tree.d.z;
+        if (dx * dx + dz * dz > 0.3) continue;
+        const g = heightAt(tree.d.x, tree.d.z);
+        if (y < g - 0.3 || y > g + tree.h) continue;
+        if (Math.hypot(x - ex, y - ey, z - ez) > REACH + 0.6) { t = maxT; break; }
+        return { kind: "tree", x, y, z, tree };
+      }
+      if (y < heightAt(x, z)) {
+        let a = t - STEP, bb = t;
+        for (let i = 0; i < 6; i++) {
+          const m = (a + bb) / 2;
+          if (o.y + dir.y * m < heightAt(o.x + dir.x * m, o.z + dir.z * m)) bb = m; else a = m;
+        }
+        const hx = o.x + dir.x * bb, hz = o.z + dir.z * bb, hy = heightAt(hx, hz);
+        const hd = Math.hypot(hx - player.x, hz - player.z), vd = Math.abs(hy - player.y);
+        if (hd <= REACH && vd < 5.5 && hd > (fp ? 0.25 : 0.6)) return { kind: "ground", x: hx, y: hy, z: hz };
+        break;
+      }
+      px = x; py = y; pz = z;
     }
     const fx = player.x + Math.sin(player.yaw) * 2.2, fz = player.z + Math.cos(player.yaw) * 2.2;
-    return { x: fx, z: fz, ok: true };
+    return { kind: "ground", x: fx, y: heightAt(fx, fz), z: fz };
+  };
+
+  /** ブロックを置く場所 */
+  const placeTarget = () => {
+    if (!aim || aim.kind === "tree") return null;
+    if (aim.kind === "block") {
+      const [nx, ny, nz] = aim.n;
+      return { ix: aim.b.ix + nx, iz: aim.b.iz + nz, yq: aim.b.yq + ny * 4 };
+    }
+    const ix = Math.floor(aim.x), iz = Math.floor(aim.z);
+    let lo = Infinity, hi = -Infinity;
+    for (let a = 0; a <= 2; a++) for (let b = 0; b <= 2; b++) {
+      const hh = heightAt(ix + 0.05 + a * 0.45, iz + 0.05 + b * 0.45);
+      lo = Math.min(lo, hh); hi = Math.max(hi, hh);
+    }
+    let yq = Math.round(((lo + hi) / 2) * 4);
+    const col = blocks.column(ix, iz);
+    if (col) for (const b of col) if (Math.abs(b.yq - yq) < 4) yq = b.yq + 4;
+    return { ix, iz, yq };
+  };
+  const canPlace = (p: { ix: number; iz: number; yq: number }, t: number) => {
+    if (blocks.column(p.ix, p.iz)?.some((b) => Math.abs(b.yq - p.yq) < 4)) return false;
+    const y0 = p.yq * 0.25;
+    if (BLOCKS[t].solid && player.x + PR > p.ix && player.x - PR < p.ix + 1 && player.z + PR > p.iz && player.z - PR < p.iz + 1 && y0 < player.y + 1.8 && y0 + 1 > player.y) return false;
+    const cx = p.ix + 0.5, cy = y0 + 0.5, cz = p.iz + 0.5;
+    if (Math.hypot(cx - player.x, cy - (player.y + 1.2), cz - player.z) > REACH + 1) return false;
+    if (Math.abs(cx) > HALF - 4 || Math.abs(cz) > HALF - 4 || y0 > 120 || y0 < -20) return false;
+    return true;
   };
 
   const drawRing = () => {
-    if (!aim || !started) { ring.visible = false; dot.visible = false; return; }
-    ring.visible = true; dot.visible = true;
-    const rr = SIZES[size];
+    ring.visible = false; dot.visible = false; ghost.visible = false;
+    if (!aim || !started || menuOpen) return;
+    const item = HOTBAR[slot];
+    if (item !== "shovel" && mode !== "break" && mode !== "chop" && aim.kind !== "tree") {
+      const p = placeTarget();
+      if (!p) return;
+      ghost.visible = true;
+      ghost.scale.setScalar(1);
+      ghost.position.set(p.ix + 0.5, p.yq * 0.25 + 0.5, p.iz + 0.5);
+      ghostMat.color.set(canPlace(p, blockOf(item)) ? 0x8fd0ff : 0xff6b6b);
+      return;
+    }
+    if (aim.kind === "block") {
+      ghost.visible = true;
+      ghost.scale.setScalar(1 - progress * 0.12);
+      ghost.position.set(aim.b.ix + 0.5, blockY(aim.b) + 0.5, aim.b.iz + 0.5);
+      ghostMat.color.set(mode === "break" ? 0xff8a3d : 0xffd27a);
+      return;
+    }
+    const cxz = aim.kind === "tree" ? { x: aim.tree.d.x, z: aim.tree.d.z } : aim;
+    ring.visible = true; dot.visible = aim.kind === "ground";
+    const rr = aim.kind === "tree" ? 0.75 * (1 - progress * 0.3) : SIZES[size];
     const p = ringGeo.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i <= RING; i++) {
       const a = (i / RING) * Math.PI * 2;
-      const x = aim.x + Math.cos(a) * rr, z = aim.z + Math.sin(a) * rr;
+      const x = cxz.x + Math.cos(a) * rr, z = cxz.z + Math.sin(a) * rr;
       p.setXYZ(i, x, heightAt(x, z) + 0.06, z);
     }
     p.needsUpdate = true;
-    dot.position.set(aim.x, heightAt(aim.x, aim.z) + 0.06, aim.z);
-    const m = tr.mat(tr.idx(aim.x, aim.z));
-    ringMat.color.set(mode === "pile" ? 0x8fd0ff : m === MAT.ROCK ? 0x9a9a9a : mode === "dig" ? 0xffb347 : 0xffffff);
+    dot.position.set(cxz.x, heightAt(cxz.x, cxz.z) + 0.06, cxz.z);
+    const m = tr.mat(tr.idx(cxz.x, cxz.z));
+    ringMat.color.set(aim.kind === "tree" ? 0x9ee26b : mode === "pile" ? 0x8fd0ff : m === MAT.ROCK ? 0xb8b8b8 : mode === "dig" ? 0xffb347 : 0xffffff);
   };
 
   const tmpCol = new THREE.Color();
   const colOf = (m: number) => tmpCol.copy(MAT_COL[m]).convertSRGBToLinear();
+  const burst = (x: number, y: number, z: number, color: number, n: number, size0 = 0.08) => {
+    const c = new THREE.Color(color).convertSRGBToLinear();
+    const k = GRAINS[gfx.level].flow;
+    for (let i = 0; i < Math.max(4, n * k); i++) {
+      grains.spawn(x + (Math.random() - 0.5) * 0.8, y + (Math.random() - 0.5) * 0.8, z + (Math.random() - 0.5) * 0.8,
+        (Math.random() - 0.5) * 5, 2 + Math.random() * 4, (Math.random() - 0.5) * 5, c, size0 + Math.random() * 0.05, 1.1);
+    }
+  };
+  const add = (k: ItemId, v: number) => { stock[k] = (stock[k] ?? 0) + v; };
 
-  // ---- 掘る・盛る ----
+  // ---- 掘る・こわす・木を切る・盛る・置く ----
   const act = (dt: number, dig: boolean, pile: boolean) => {
     mode = null;
-    if (!aim || done && false) return;
-    const rr = SIZES[size], area = (Math.PI * rr * rr) / 2;
+    if (placeCool > 0) placeCool -= dt;
+    if (!aim || menuOpen) { progress = 0; progKey = null; return; }
     const gs = GRAINS[gfx.level].flow;
+    if (dig && aim.kind === "block") {
+      mode = "break";
+      const b = aim.b, def = BLOCKS[b.t];
+      if (progKey !== b) { progKey = b; progress = 0; }
+      progress += (dt * (upShovel ? 1.6 : 1)) / (0.2 + def.hard * 1.1);
+      if (crunchT <= 0) { sound.knock(def.hard); crunchT = 0.22; }
+      if (progress >= 1) {
+        progress = 0; progKey = null;
+        unholdB(b);
+        blocks.remove(b);
+        add(def.item, 1);
+        burst(b.ix + 0.5, blockY(b) + 0.5, b.iz + 0.5, def.color, 40);
+        sound.crunch(1, 0.3);
+      }
+      return;
+    }
+    if (dig && aim.kind === "tree") {
+      mode = "chop";
+      const tree = aim.tree;
+      if (progKey !== tree) { progKey = tree; progress = 0; }
+      progress += (dt * (upShovel ? 1.5 : 1)) / (0.6 + tree.wood * 0.18);
+      if (crunchT <= 0) { sound.knock(0.45); crunchT = 0.3; burst(aim.x, aim.y, aim.z, 0x8a6a45, 8, 0.05); }
+      if (progress >= 1) {
+        progress = 0; progKey = null;
+        tree.chopped = true; tree.d.hidden = true;
+        placeDeco(tree.d);
+        add("wood", tree.wood);
+        const g = heightAt(tree.d.x, tree.d.z);
+        burst(tree.d.x, g + tree.h * 0.6, tree.d.z, tree.kind === 2 ? 0x7a6650 : 0x5f8236, 70, 0.1);
+        sound.crunch(0.4, 0.3);
+        say(`木を${tree.wood}本手に入れた(持ち物 ${Math.round(stock.wood ?? 0)}本)`, 2.2, "wood");
+        save();
+      }
+      return;
+    }
+    progress = 0; progKey = null;
     if (dig) {
+      if (aim.kind !== "ground") return;
       mode = "dig";
-      const room = cap() - bag;
-      if (room <= 0.01) { say("バッグがいっぱい。右クリック(盛る)で土を置こう", 2.6, "full"); return; }
-      const res = tr.dig(aim.x, aim.z, rr, (volRate() / area) * dt, room);
-      if (res.vol <= 1e-5) {
-        if (tr.mat(tr.idx(aim.x, aim.z)) === MAT.ROCK) {
-          say("岩盤は掘れません", 1.6, "rock");
+      const rr = SIZES[size], area = (Math.PI * rr * rr) / 2;
+      const room = Math.max(0, cap() - soilOf(stock));
+      const k = tr.idx(aim.x, aim.z), m0 = tr.mat(k);
+      const ore = m0 === MAT.ROCK ? oreAt(aim.x, tr.h[k] - 0.15, aim.z) : 0;
+      const vols = tr.dig(aim.x, aim.z, rr, (volRate() / area) * dt, room);
+      const soil = vols[0] + vols[1] + vols[2] + vols[3], total = soil + vols[4];
+      if (total <= 1e-5) {
+        if (m0 === MAT.ROCK) {
+          say("ここから下はかたい岩盤で掘れません", 1.8, "bed");
           if (crunchT <= 0) { sound.clink(); crunchT = 0.3; }
-        }
+        } else if (room <= 0.01) say("バッグがいっぱい。右クリックで土を盛るか、持ち物(E)でブロックにしよう", 3, "full");
         return;
       }
-      bag += res.vol;
+      add("sand", vols[0] + vols[1]); add("dirt", vols[2]); add("clay", vols[3]); add("stone", vols[4]);
+      if (ore && vols[4] > 0) {
+        oreAcc[ore] += vols[4];
+        while (oreAcc[ore] >= ORE_VOL) {
+          oreAcc[ore] -= ORE_VOL;
+          add(ORE_ITEM[ore], 1);
+          sound.clink();
+          say(`${ORE_NAME[ore]}を手に入れた!(${Math.round(stock[ORE_ITEM[ore]] ?? 0)}個)`, 2, "ore" + ore);
+        }
+      }
       terrainChanged = true;
       // 土をすくって背中のバッグへ投げ入れる
-      const n = Math.min(60, Math.round(res.vol * 260 * gs) + 1);
-      const c = colOf(Math.max(0, res.mat));
+      let mm = 0;
+      for (let i = 1; i < 5; i++) if (vols[i] > vols[mm]) mm = i;
+      const n = Math.min(60, Math.round(total * 260 * gs) + 1);
+      const c = ore && vols[4] > soil ? new THREE.Color(ORE_COL[ore]).convertSRGBToLinear() : colOf(mm);
       const y = heightAt(aim.x, aim.z);
       for (let i = 0; i < n; i++) {
         const a = Math.random() * Math.PI * 2, s = Math.random() * rr;
@@ -1082,31 +1592,66 @@ export function createSands(
         const tx = player.x - x, tz = player.z - z;
         grains.spawn(x, y + 0.1, z, tx * 0.9 + (Math.random() - 0.5) * 2, 4 + Math.random() * 4, tz * 0.9 + (Math.random() - 0.5) * 2, c, 0.06 + Math.random() * 0.05, 1.2);
       }
-      if (Math.random() < 0.35 * gs) grains.spawn(aim.x, y + 0.3, aim.z, (Math.random() - 0.5) * 1.5, 0.8, (Math.random() - 0.5) * 1.5, colOf(Math.max(0, res.mat)), 0.9 + Math.random() * 0.8, 1.4, 0.03);
-      if (crunchT <= 0) { sound.crunch(res.mat >= 2 ? 1 : 0); crunchT = 0.24; }
-    } else if (pile) {
-      mode = "pile";
-      if (bag <= 0.01) { say("バッグが空です。まず掘ろう", 2, "empty"); return; }
-      const v = tr.pile(aim.x, aim.z, rr, ((volRate() * 1.5) / area) * dt, bag);
-      if (v <= 1e-5) return;
-      bag = Math.max(0, bag - v);
-      terrainChanged = true;
-      const n = Math.min(60, Math.round(v * 200 * gs) + 1);
-      const c = colOf(MAT.LOOSE);
-      const sy = player.y + 1.3;
-      for (let i = 0; i < n; i++) {
-        const a = Math.random() * Math.PI * 2, s = Math.random() * rr;
-        const tx = aim.x + Math.cos(a) * s, tz = aim.z + Math.sin(a) * s;
-        const T = 0.55;
-        const ty = heightAt(tx, tz);
-        const vy = (ty - sy + 9 * T * T) / T;
-        grains.spawn(player.x, sy, player.z, (tx - player.x) / T, vy, (tz - player.z) / T, c, 0.06 + Math.random() * 0.05, 1.4);
-      }
-      if (crunchT <= 0) { sound.crunch(0, 0.12); crunchT = 0.2; }
+      if (Math.random() < 0.35 * gs) grains.spawn(aim.x, y + 0.3, aim.z, (Math.random() - 0.5) * 1.5, 0.8, (Math.random() - 0.5) * 1.5, colOf(mm), 0.9 + Math.random() * 0.8, 1.4, 0.03);
+      if (crunchT <= 0) { if (mm === MAT.ROCK) sound.knock(0.9); else sound.crunch(mm >= 2 ? 1 : 0); crunchT = 0.24; }
+      return;
     }
+    if (!pile) return;
+    const item = HOTBAR[slot];
+    if (item !== "shovel") {
+      mode = "place";
+      if (placeCool > 0) return;
+      if ((stock[item] ?? 0) < 1) { say(`${ITEM_NAME[item]}がありません。持ち物(E)で作れます`, 2.4, "none" + item); return; }
+      const t = blockOf(item);
+      const p = placeTarget();
+      if (!p || !canPlace(p, t)) return;
+      const b = blocks.add(t, p.ix, p.iz, p.yq);
+      if (!b) return;
+      stock[item] = (stock[item] ?? 0) - 1;
+      holdB(b);
+      placeCool = 0.22;
+      sound.place();
+      burst(p.ix + 0.5, p.yq * 0.25, p.iz + 0.5, 0xd8c39a, 10, 0.05);
+      return;
+    }
+    if (aim.kind !== "ground") { say("土はブロックの上には盛れません", 1.6, "noPile"); return; }
+    mode = "pile";
+    const have = soilOf(stock);
+    if (have <= 0.01) { say("バッグが空です。まず掘ろう", 2, "empty"); return; }
+    const rr = SIZES[size], area = (Math.PI * rr * rr) / 2;
+    const v = tr.pile(aim.x, aim.z, rr, ((volRate() * 1.5) / area) * dt, have);
+    if (v <= 1e-5) return;
+    takeSoil(stock, v);
+    terrainChanged = true;
+    const n = Math.min(60, Math.round(v * 200 * gs) + 1);
+    const c = colOf(MAT.LOOSE);
+    const sy = player.y + 1.3;
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, s = Math.random() * rr;
+      const tx = aim.x + Math.cos(a) * s, tz = aim.z + Math.sin(a) * s;
+      const T = 0.55;
+      const ty = heightAt(tx, tz);
+      const vy = (ty - sy + 9 * T * T) / T;
+      grains.spawn(player.x, sy, player.z, (tx - player.x) / T, vy, (tz - player.z) / T, c, 0.06 + Math.random() * 0.05, 1.4);
+    }
+    if (crunchT <= 0) { sound.crunch(0, 0.12); crunchT = 0.2; }
   };
 
-  let animPhase = 0, digPhase = 0;
+  // 主人公の足もと(地面か、乗れる高さのブロック)
+  const groundP = (x: number, z: number) => {
+    const t = heightAt(x, z);
+    if (!blocks.count) return t;
+    const b = blocks.floorAt(x, z, PR, player.y + 0.56);
+    return b > t ? b : t;
+  };
+  const solids: Solids = {
+    wall: (x, z, y) => blocks.count > 0 && blocks.hits(x, z, PR, y, 1.75, 0.56),
+    ceil: (x, z, y) => (blocks.count ? blocks.ceilAt(x, z, PR, y) : Infinity),
+    terrain: heightAt,
+  };
+  const setSlot = (i: number) => { slot = (i + HOTBAR.length) % HOTBAR.length; progress = 0; progKey = null; emit(); };
+
+  let animPhase = 0, digPhase = 0, heldSlot = -1;
   const animate = (dt: number) => {
     const p = player;
     rig.root.position.set(p.x, p.y, p.z);
@@ -1119,11 +1664,11 @@ export function createSands(
     const ll = -Math.sin(animPhase) * sw, lr = -ll;
     let bodyX = moving ? sp * 0.012 : 0;
     let bodyY = moving ? Math.abs(Math.sin(animPhase)) * 0.08 * sw : Math.sin(clock * 2) * 0.015;
-    if (mode === "dig") {
-      digPhase += dt * 9;
+    if (mode === "dig" || mode === "break" || mode === "chop") {
+      digPhase += dt * (mode === "dig" ? 9 : 12);
       const s = Math.sin(digPhase);
       ar = -0.9 + s * 0.7; al = -0.7 + s * 0.6; bodyX = 0.35 + s * 0.15;
-    } else if (mode === "pile") {
+    } else if (mode === "pile" || mode === "place") {
       digPhase += dt * 7;
       const s = Math.sin(digPhase);
       ar = -1.4 + s * 0.5; al = -1.2 + s * 0.4; bodyX = 0.1;
@@ -1137,14 +1682,21 @@ export function createSands(
     rig.legR.rotation.x += (lr - rig.legR.rotation.x) * k;
     rig.body.rotation.x += (bodyX - rig.body.rotation.x) * k;
     rig.body.position.y = bodyY + (p.swimming ? 0.6 : 0);
-    const fill = bag / cap();
+    const fill = clamp(soilOf(stock) / cap(), 0, 1);
+    rig.shovel.visible = slot === 0;
+    rig.held.visible = slot !== 0;
+    if (slot !== heldSlot) {
+      heldSlot = slot;
+      const it = HOTBAR[slot];
+      if (it !== "shovel") (rig.held.material as THREE.MeshStandardMaterial).color.set(BLOCKS[blockOf(it)].color);
+    }
     rig.bag.scale.set(0.8 + fill * 0.5, 0.75 + fill * 0.65, 0.7 + fill * 0.8);
     rig.bag.position.z = -0.3 - fill * 0.12;
   };
 
   const SIM = 1 / 90;
   let simAcc = 0;
-  let raf = 0, last = performance.now(), hudT = 0, miniT = 0, saveT = 0, envT = 0, mapT = 0, flowSm = 0;
+  let raf = 0, last = performance.now(), hudT = 0, miniT = 0, saveT = 0, envT = 0, mapT = 0, flowSm = 0, slowT = 0, lightT = 0;
   const loop = (now: number) => {
     raf = requestAnimationFrame(loop);
     const dt = Math.min((now - last) / 1000, 1 / 20);
@@ -1173,8 +1725,10 @@ export function createSands(
       jump = jump || pad.a;
       dig = dig || pad.rt > 0.3;
       pile = pile || pad.lt > 0.3;
-      if (edge("size", pad.x || pad.rb)) size = (size + 1) % SIZES.length;
-      if (edge("sizeb", pad.lb)) size = (size + SIZES.length - 1) % SIZES.length;
+      if (edge("size", pad.x)) size = (size + 1) % SIZES.length;
+      if (edge("rb", pad.rb)) setSlot(slot + 1);
+      if (edge("lb", pad.lb)) setSlot(slot - 1);
+      if (edge("menu", pad.y) && started) opts.onPadMenu?.();
       if (pad.rx || pad.ry) look(-pad.rx * 240 * dt, pad.ry * 150 * dt);
       if (edge("start", pad.start || pad.a) && !started) opts.onPadStart?.();
     }
@@ -1184,17 +1738,23 @@ export function createSands(
       const jumpPressed = jump && !prevJump;
       prevJump = jump;
       const busy = dig || pile;
-      const ev = stepPlayer(player, { mx, mz, run, jumpPressed, jumpHeld: jump, camYaw, busy }, dt, heightAt);
+      const ev = stepPlayer(player, { mx, mz, run, jumpPressed, jumpHeld: jump, camYaw, busy }, dt, groundP, solids);
+      if (fp) player.yaw = camYaw + Math.PI;
       for (const pl of pillars) {
         if (player.y > pl.top - 0.1) continue;
         const dx = player.x - pl.x, dz = player.z - pl.z, d = Math.hypot(dx, dz), min = pl.r + 0.42;
         if (d < min && d > 1e-6) { player.x = pl.x + (dx / d) * min; player.z = pl.z + (dz / d) * min; }
       }
+      for (const t of nearTrees) {
+        if (t.chopped || player.y > heightAt(t.d.x, t.d.z) + t.h * 0.5) continue;
+        const dx = player.x - t.d.x, dz = player.z - t.d.z, d = Math.hypot(dx, dz), min = 0.22 * t.d.s + PR;
+        if (d < min && d > 1e-6) { player.x = t.d.x + (dx / d) * min; player.z = t.d.z + (dz / d) * min; }
+      }
       if (ev === "jump") sound.jump();
       if (ev === "splash") sound.splash();
       if (ev === "edge") say("この先は砂嵐で進めない", 2, "edge");
       // 前へ歩くときだけ、カメラをゆっくり背中側へ回す
-      const forward = mz > 0.35 && Math.abs(mx) < 0.5 && !busy;
+      const forward = mz > 0.35 && Math.abs(mx) < 0.5 && !busy && !fp;
       if (forward && clock - lastLook > 2.2 && !locked()) {
         let d = player.yaw + Math.PI - camYaw;
         while (d > Math.PI) d -= Math.PI * 2;
@@ -1204,6 +1764,13 @@ export function createSands(
       placeCamera(dt);
       aim = findAim();
       act(dt, dig, pile);
+      slowT -= dt;
+      if (slowT <= 0) {
+        slowT = 0.5;
+        nearTrees = trees.filter((t) => !t.chopped && Math.abs(t.d.x - player.x) < 16 && Math.abs(t.d.z - player.z) < 16);
+        updateLod(player.x, player.z);
+        checkRegion(false);
+      }
       // 探知機: いちばん近い、まだ見つけていないお宝との距離
       let best = Infinity;
       for (const o of tobjs) {
@@ -1243,6 +1810,8 @@ export function createSands(
       const a = clock * 0.05;
       camera.position.set(Math.cos(a) * 150, 46, Math.sin(a) * 150);
       camera.lookAt(0, 8, 0);
+      slowT -= dt;
+      if (slowT <= 0) { slowT = 0.5; updateLod(camera.position.x, camera.position.z); }
     }
 
     // 崩れる計算(1秒に90回)
@@ -1290,7 +1859,9 @@ export function createSands(
     }
 
     grains.update(dt, heightAt);
+    syncBlocks();
     animate(dt);
+    rig.root.visible = !(fp && started);
     drawRing();
     if (toastT > 0) { toastT -= dt; if (toastT <= 0) toast = null; }
 
@@ -1309,6 +1880,7 @@ export function createSands(
       env = baker.update();
       waterMat.envMap = env;
       for (const o of tobjs) o.mt.envMap = env;
+      for (const m of envMats) m.envMap = env;
     }
     hemi.color.copy(mood.amb); hemi.intensity = mood.hemi;
     const lightDir = elev > -0.05 ? sunDir : sunDir.clone().negate();
@@ -1329,6 +1901,30 @@ export function createSands(
     (rig.lamp.material as THREE.MeshStandardMaterial).emissiveIntensity = night * 3;
     lanternMat.emissiveIntensity = 0.3 + night * 3;
     lanternLight.intensity = night * 14;
+    // ブロックの灯り
+    for (const m of lampMats) m.emissiveIntensity = 0.45 + night * 2.2;
+    lightT -= dt;
+    if (lightT <= 0) {
+      lightT = 0.25;
+      const fx = started ? player.x : camera.position.x, fz = started ? player.z : camera.position.z;
+      const near = lightBlocks
+        .map((b) => ({ b, d: Math.hypot(b.ix + 0.5 - fx, b.iz + 0.5 - fz) }))
+        .filter((o) => o.d < 45)
+        .sort((p, q) => p.d - q.d);
+      blockLights.forEach((l, i) => {
+        const o = near[i];
+        l.userData.b = o?.b ?? null;
+        if (o) l.position.set(o.b.ix + 0.5, blockY(o.b) + (BLOCKS[o.b.t].solid ? 0.5 : 0.85), o.b.iz + 0.5);
+      });
+    }
+    for (const l of blockLights) {
+      const b = l.userData.b as Block | null;
+      if (!b) { l.intensity = 0; continue; }
+      const def = BLOCKS[b.t], torch = def.item === "torch";
+      l.color.set(torch ? 0xffa850 : 0x9fe8ff);
+      const flick = torch ? 0.85 + Math.sin(clock * 13 + b.ix) * 0.08 + Math.sin(clock * 29 + b.iz) * 0.07 : 1;
+      l.intensity = (1.5 + night * 13) * def.light * flick;
+    }
     waterMat.color.setRGB(lerp(0.08, 0.17, 1 - night), lerp(0.22, 0.52, 1 - night), lerp(0.3, 0.6, 1 - night));
     waterNorm.offset.set(clock * 0.004, clock * 0.0025);
     water.position.x = Math.round(camera.position.x / 10) * 10;
@@ -1361,6 +1957,28 @@ export function createSands(
     look,
     setSize: (i) => { size = clamp(i, 0, SIZES.length - 1); emit(); },
     cycleSize: () => { size = (size + 1) % SIZES.length; emit(); },
+    setSlot,
+    cycleSlot: (d) => setSlot(slot + d),
+    craft: (i) => {
+      const rc = RECIPES[i];
+      if (!rc || (rc.out === "ironShovel" && upShovel) || (rc.out === "bigBag" && upBag)) return false;
+      if (!craftItem(stock, rc)) return false;
+      if (rc.out === "ironShovel") upShovel = true;
+      if (rc.out === "bigBag") upBag = true;
+      sound.clink();
+      save();
+      emit();
+      return true;
+    },
+    toggleView: () => {
+      fp = !fp;
+      if (!fp) camPitch = clamp(camPitch, -0.3, 1.35);
+      emit();
+    },
+    menu: (open) => {
+      menuOpen = open;
+      if (open) { mouseDig = false; mousePile = false; if (locked()) document.exitPointerLock(); }
+    },
     setMuted: (m) => sound.setMuted(m),
     setQuality: (q) => gfx.setPref(q),
     dispose: () => {

@@ -12,7 +12,7 @@ export const categories = [
 export const games: Game[] = [
   { slug: "circuit", category: "3d", name: "サンセット・サーキット", description: "夕暮れの海沿いコースで、CPU 3台と3周のレース。ドリフトでブーストをためて抜き去る" },
   { slug: "island", category: "3d", name: "ひかりの島", description: "島を歩いて、跳んで、滑空して、泳いで。どこへでも行ける島で光のかけら30個を探す" },
-  { slug: "sands", category: "3d", name: "すなの大地", description: "崩れて流れる砂の大地を掘って、埋まったお宝24個を探す。掘った土は盛って坂や足場に" },
+  { slug: "sands", category: "3d", name: "すなの大地", description: "崩れて流れる砂の大地を掘って、お宝24個を探す。木や鉱石を集めてブロックを作り、家や道も建てられる" },
   { slug: "g2048", category: "puzzle", name: "2048", description: "同じ数字をぶつけて合わせ、2048を作る" },
   { slug: "slide", category: "puzzle", name: "スライドパズル", description: "1から15のタイルを動かして順番に並べる" },
   { slug: "lights", category: "puzzle", name: "ライトアウト", description: "5×5の明かりを全部消す。押すと上下左右も反転する" },

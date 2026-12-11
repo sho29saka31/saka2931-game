@@ -9,6 +9,7 @@ import { loadQuality } from "../components/quality";
 import type { GfxInfo } from "../components/gfx";
 import { DEFS } from "./treasures";
 import type { Handle, Hud, Save } from "./engine";
+import { BLOCKS, HOTBAR, ITEM_NAME, RECIPES, blockOf, canCraft, recipeName, type ItemId, type Stock } from "./blocks";
 
 const SAVE_KEY = "sands-save";
 const TOTAL = DEFS.length;
@@ -36,7 +37,15 @@ function writeSave(s: Save) {
 const KEY_DIR: Record<string, [number, number]> = {
   KeyW: [0, 1], ArrowUp: [0, 1], KeyS: [0, -1], ArrowDown: [0, -1], KeyA: [-1, 0], ArrowLeft: [-1, 0], KeyD: [1, 0], ArrowRight: [1, 0],
 };
-const KEYS = new Set([...Object.keys(KEY_DIR), "Space", "ShiftLeft", "ShiftRight", "KeyF", "KeyG", "KeyQ", "KeyE", "Digit1", "Digit2", "Digit3", "KeyR"]);
+const DIGITS = ["Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0"];
+const KEYS = new Set([...Object.keys(KEY_DIR), ...DIGITS, "Space", "ShiftLeft", "ShiftRight", "KeyF", "KeyG", "KeyE", "KeyV", "KeyR", "Escape"]);
+const hex = (c: number) => `#${c.toString(16).padStart(6, "0")}`;
+const TREES = ["ヤシの木", "アカシアの木", "枯れ木"];
+const BLOCK_NAMES = BLOCKS.map((b) => ITEM_NAME[b.item]);
+const MATERIALS: ItemId[] = ["sand", "dirt", "clay", "stone", "wood", "iron", "gold", "crystal"];
+const VOL = new Set<ItemId>(["sand", "dirt", "clay", "stone"]);
+const amount = (k: ItemId, v: number) => (VOL.has(k) ? `${v.toFixed(1)}㎥` : `${Math.floor(v + 1e-6)}`);
+const needText = (need: Stock) => Object.entries(need).map(([k, v]) => `${ITEM_NAME[k as ItemId]} ${VOL.has(k as ItemId) ? `${v}㎥` : v}`).join("・");
 
 export default function Client() {
   const mount = useRef<HTMLDivElement>(null);
@@ -53,6 +62,18 @@ export default function Client() {
   const [showFps, setShowFps] = useState(false);
   const [locked, setLocked] = useState(false);
   const [book, setBook] = useState(false);
+  const [menu, setMenuState] = useState(false);
+  const menuRef = useRef(false);
+  const setMenu = useCallback((open: boolean) => {
+    menuRef.current = open;
+    setMenuState(open);
+    const h = handle.current;
+    if (!h) return;
+    h.menu(open);
+    if (open) { h.input.mx = 0; h.input.mz = 0; h.input.dig = false; h.input.pile = false; }
+  }, []);
+  const padMenu = useRef<() => void>(() => {});
+  padMenu.current = () => setMenu(!menuRef.current);
   const padStart = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -71,6 +92,7 @@ export default function Client() {
         muted: localStorage.getItem("sands-muted") === "1",
         onInfo: setInfo,
         onPadStart: () => padStart.current(),
+        onPadMenu: () => padMenu.current(),
         onLock: setLocked,
       });
       setState("ok");
@@ -84,6 +106,7 @@ export default function Client() {
     const apply = () => {
       const h = handle.current;
       if (!h) return;
+      if (menuRef.current) return;
       let x = 0, y = 0;
       for (const c of held) { const d = KEY_DIR[c]; if (d) { x += d[0]; y += d[1]; } }
       h.input.mx = Math.max(-1, Math.min(1, x));
@@ -98,11 +121,12 @@ export default function Client() {
       if (!h || !hud?.started || !KEYS.has(e.code)) return;
       if (e.target instanceof HTMLElement && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
       e.preventDefault();
-      if (e.code === "KeyQ") h.look(-14, 0);
-      if (e.code === "KeyE") h.look(14, 0);
-      if (e.code === "Digit1") h.setSize(0);
-      if (e.code === "Digit2") h.setSize(1);
-      if (e.code === "Digit3") h.setSize(2);
+      if (e.code === "KeyE" && !e.repeat) { setMenu(!menuRef.current); held.clear(); apply(); return; }
+      if (e.code === "Escape") { if (menuRef.current) setMenu(false); return; }
+      if (menuRef.current) return;
+      const di = DIGITS.indexOf(e.code);
+      if (di >= 0) h.setSlot(di);
+      if (e.code === "KeyV" && !e.repeat) h.toggleView();
       if (e.code === "KeyR" && !e.repeat) h.cycleSize();
       held.add(e.code);
       apply();
@@ -113,7 +137,7 @@ export default function Client() {
     window.addEventListener("keyup", up);
     window.addEventListener("blur", blur);
     return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); window.removeEventListener("blur", blur); };
-  }, [hud?.started]);
+  }, [hud?.started, setMenu]);
 
   useEffect(() => {
     if (hud?.done && hud.started && !submitted.current) {
@@ -140,7 +164,10 @@ export default function Client() {
   const move = (x: number, y: number) => { const h = handle.current; if (h) { h.input.mx = x; h.input.mz = -y; h.input.run = Math.hypot(x, y) > 0.9; } };
   const set = (k: "jump" | "dig" | "pile") => (d: boolean) => { if (handle.current) handle.current.input[k] = d; };
   const playing = hud?.started;
-  const hasSave = !!saved && (saved.found.length > 0 || !!saved.terrain);
+  const hasSave = !!saved && (saved.found.length > 0 || !!saved.terrain || !!saved.blocks);
+  const stock = hud?.stock ?? {};
+  const slotItem = hud ? HOTBAR[hud.slot] : "shovel";
+  const craft = (i: number) => { handle.current?.craft(i); };
   const sig = hud?.signal ?? 0;
 
   return (
@@ -180,16 +207,44 @@ export default function Client() {
                   <div className="mt-0.5 h-1.5 w-24 overflow-hidden rounded bg-white/25">
                     <div className={`h-full ${hud.bag >= hud.cap - 0.05 ? "bg-orange-400" : "bg-teal-300"}`} style={{ width: `${Math.min(100, (hud.bag / hud.cap) * 100)}%` }} />
                   </div>
-                  <div className="mt-1 text-[10px] text-white/85">シャベル Lv{hud.level + 1}・はば {SIZE_NAME[hud.size]}</div>
-                  {hud.aim && <div className="text-[10px] text-white/85">{hud.aim.mat}{hud.aim.depth > 0 ? `・${hud.aim.depth}m 掘った` : ""}</div>}
+                  <div className="mt-1 text-[10px] text-white/85">{hud.ironShovel ? "鉄の" : ""}シャベル Lv{hud.level + 1}・はば {SIZE_NAME[hud.size]}</div>
+                  {hud.aim && <div className="text-[10px] text-white/85">{hud.aim.what}{hud.aim.depth > 0 ? `・${hud.aim.depth}m 掘った` : ""}</div>}
+                  {(hud.mode === "break" || hud.mode === "chop") && (
+                    <div className="mt-1 h-1.5 w-24 overflow-hidden rounded bg-white/25"><div className="h-full bg-amber-300" style={{ width: `${Math.min(100, hud.progress * 100)}%` }} /></div>
+                  )}
+                </div>
+
+                {/* 手に持つもの */}
+                <div className={`absolute left-1/2 flex -translate-x-1/2 gap-1 rounded-lg bg-black/35 p-1 ${touch ? "top-1 max-w-[calc(100%-230px)] touch-pan-x overflow-x-auto" : "bottom-2"}`}>
+                  {HOTBAR.map((it, i) => {
+                    const n = it === "shovel" ? null : Math.floor((stock[it] ?? 0) + 1e-6);
+                    return (
+                      <button
+                        key={it}
+                        type="button"
+                        title={it === "shovel" ? "シャベル" : ITEM_NAME[it]}
+                        aria-label={it === "shovel" ? "シャベル" : `${ITEM_NAME[it]} ${n}個`}
+                        onClick={(e) => { e.stopPropagation(); handle.current?.setSlot(i); }}
+                        className={`relative flex h-8 w-8 shrink-0 select-none items-center justify-center rounded-md border text-[10px] font-bold text-white sm:h-10 sm:w-10 ${hud.slot === i ? "border-amber-200 bg-white/30" : "border-white/25 bg-black/20"}`}
+                      >
+                        {it === "shovel" ? (
+                          <span className="text-[9px] leading-tight sm:text-[10px]">掘る<br />盛る</span>
+                        ) : (
+                          <span className={`block h-5 w-5 rounded-[3px] sm:h-6 sm:w-6 ${n ? "" : "opacity-35"}`} style={{ background: it === "torch" ? "linear-gradient(#ffcc66 0 35%, #6b4a2c 35%)" : hex(BLOCKS[blockOf(it)].color), boxShadow: "inset 0 0 0 1px rgba(0,0,0,0.25)" }} />
+                        )}
+                        {n !== null && <span className="absolute bottom-0 right-0.5 text-[9px] drop-shadow-[0_1px_1px_rgba(0,0,0,0.9)]">{n}</span>}
+                        {!touch && <span className="absolute left-0.5 top-0 text-[8px] text-white/70">{(i + 1) % 10}</span>}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {hud.toast && (
                   <div className="pointer-events-none absolute inset-x-0 top-[22%] px-4 text-center text-base font-bold text-amber-100 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] sm:text-xl">{hud.toast}</div>
                 )}
                 {hud.swimming && <div className="pointer-events-none absolute inset-x-0 bottom-24 text-center text-xs text-white/80">泳いでいます(ジャンプで上がる)</div>}
-                {!touch && !locked && !hud.done && (
-                  <div className="pointer-events-none absolute inset-x-0 bottom-10 text-center text-[11px] text-white/75">画面をクリックするとマウスで視点を動かせます。左クリックで掘る、右クリックで盛る(Esc で解除)</div>
+                {!touch && !locked && !hud.done && !menu && (
+                  <div className="pointer-events-none absolute inset-x-0 bottom-14 text-center text-[11px] text-white/75">画面をクリックするとマウスで視点を動かせます。左クリックで掘る・こわす・木を切る、右クリックで盛る・置く(Esc で解除)</div>
                 )}
                 {hud.done && !hud.toast && (
                   <div className="absolute inset-x-0 top-1/4 flex flex-col items-center gap-2 text-center text-white">
@@ -209,8 +264,8 @@ export default function Client() {
                       onMove={move}
                     />
                     <div className="absolute bottom-4 right-3 grid grid-cols-2 gap-2">
-                      <HoldButton label="盛る" onChange={set("pile")} className="h-16 w-16 text-sm" />
-                      <HoldButton label="掘る" onChange={set("dig")} className="h-[72px] w-[72px] border-amber-200/70 bg-amber-300/25 text-base" />
+                      <HoldButton label={slotItem === "shovel" ? "盛る" : "置く"} onChange={set("pile")} className="h-16 w-16 text-sm" />
+                      <HoldButton label={TREES.includes(hud.aim?.what ?? "") ? "切る" : BLOCK_NAMES.includes(hud.aim?.what ?? "") ? "こわす" : "掘る"} onChange={set("dig")} className="h-[72px] w-[72px] border-amber-200/70 bg-amber-300/25 text-base" />
                       <button
                         type="button"
                         onPointerDown={(e) => { e.preventDefault(); handle.current?.cycleSize(); }}
@@ -220,9 +275,45 @@ export default function Client() {
                       </button>
                       <HoldButton label="ジャンプ" onChange={set("jump")} className="h-14 w-[72px] text-xs" />
                     </div>
+                    <div className="absolute right-3 top-40 flex flex-col gap-2">
+                      <button type="button" onPointerDown={(e) => { e.preventDefault(); setMenu(!menu); }} className="h-10 w-16 touch-none select-none rounded-full border border-white/40 bg-white/15 text-xs font-bold text-white backdrop-blur active:bg-white/35">持ち物</button>
+                      <button type="button" onPointerDown={(e) => { e.preventDefault(); handle.current?.toggleView(); }} className="h-10 w-16 touch-none select-none rounded-full border border-white/40 bg-white/15 text-xs font-bold text-white backdrop-blur active:bg-white/35">{hud.fp ? "うしろ" : "目線"}</button>
+                    </div>
                   </>
                 )}
               </>
+            )}
+            {playing && menu && (
+              <div className="absolute inset-0 z-10 flex items-start justify-center overflow-y-auto bg-black/55 p-3 text-white sm:items-center" onPointerDown={(e) => e.stopPropagation()}>
+                <div className="w-full max-w-xl rounded-xl bg-stone-900/90 p-4 shadow-xl">
+                  <div className="flex items-center justify-between">
+                    <div className="text-base font-bold">持ち物とクラフト</div>
+                    <button type="button" className="rounded-md border border-white/40 px-3 py-1 text-sm hover:bg-white/10" onClick={() => setMenu(false)}>閉じる{touch ? "" : "(E)"}</button>
+                  </div>
+                  <div className="mt-3 grid grid-cols-4 gap-1.5 text-xs">
+                    {MATERIALS.map((k) => (
+                      <div key={k} className="rounded-md bg-white/10 px-2 py-1.5"><div className="text-white/70">{ITEM_NAME[k]}</div><div className="font-mono font-bold">{amount(k, stock[k] ?? 0)}</div></div>
+                    ))}
+                  </div>
+                  <div className="mt-1 text-[11px] text-white/70">バッグに入る土・砂・粘土は {hud?.cap ?? 0}㎥ まで。石は岩を掘ると、鉄・金・水晶は色のついた鉱脈を掘ると出ます。木は木を切ると手に入ります。</div>
+                  <div className="mt-3 text-sm font-bold">作る</div>
+                  <ul className="mt-1.5 grid gap-1.5 sm:grid-cols-2">
+                    {RECIPES.map((r, i) => {
+                      const owned = (r.out === "ironShovel" && hud?.ironShovel) || (r.out === "bigBag" && hud?.bigBag);
+                      const ok = !owned && canCraft(stock, r);
+                      return (
+                        <li key={i} className="flex items-center justify-between gap-2 rounded-md bg-white/10 px-2 py-1.5">
+                          <div className="min-w-0">
+                            <div className="text-sm font-bold">{recipeName(r)}{r.n > 1 ? ` ×${r.n}` : ""}</div>
+                            <div className="text-[11px] text-white/70">{owned ? "持っています" : needText(r.need)}{r.note ? `(${r.note})` : ""}</div>
+                          </div>
+                          <button type="button" disabled={!ok} onClick={() => craft(i)} className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-bold ${ok ? "bg-amber-400 text-stone-900 hover:bg-amber-300" : "bg-white/10 text-white/40"}`}>作る</button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              </div>
             )}
             {showFps && info && <FpsBadge fps={info.fps} level={info.level} scale={info.scale} />}
             {state === "ok" && !playing && (
@@ -230,13 +321,13 @@ export default function Client() {
                 <div className="text-2xl font-bold sm:text-3xl">すなの大地</div>
                 <div className="max-w-md text-xs leading-relaxed text-white/90 sm:text-sm">
                   さらさらの砂、しっとりした土、かたい粘土。掘ればまわりから崩れて流れこみます。
-                  探知機の音をたよりに、大地に埋まったお宝{TOTAL}個を掘り出そう。掘った土はバッグにたまるので、盛って坂や足場にしよう。
+                  探知機の音をたよりに、大地に埋まったお宝{TOTAL}個を掘り出そう。岩山で鉱石を掘り、木を切り、ブロックを作って家や道も建てられます。
                 </div>
                 <div className="flex flex-wrap justify-center gap-2">
                   {hasSave && <button className={`${btn} px-6 py-2.5 text-base`} onClick={() => start(false)}>つづきから({saved!.found.length}/{TOTAL})</button>}
                   <button className={hasSave ? "rounded-md border border-white/70 px-4 py-2 text-sm hover:bg-white/10" : `${btn} px-6 py-2.5 text-base`} onClick={() => start(true)}>はじめから</button>
                 </div>
-                {hasSave && <div className="text-[11px] text-white/75">「はじめから」を選ぶと、掘った地形もお宝ももとに戻ります</div>}
+                {hasSave && <div className="text-[11px] text-white/75">「はじめから」を選ぶと、掘った地形も建てたものもお宝ももとに戻ります</div>}
                 <div className="text-[11px] text-white/80">ベストクリアタイム {fmt(best)}</div>
               </div>
             )}
@@ -270,12 +361,14 @@ export default function Client() {
       )}
       <dl className="mt-6 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm text-gray-600">
         <dt className="font-medium text-gray-900">遊び方</dt><dd>探知機の音が速くなる方へ進み、足もとを掘ります。お宝が見えたら近づくと拾えます。深いお宝は穴のまわりが崩れてくるので、広めに掘るか、土を盛って足場を作ろう。3個見つけるごとにシャベルとバッグが強くなります</dd>
-        <dt className="font-medium text-gray-900">土の種類</dt><dd>砂はさらさら流れてゆるい坂になり、土は少し立ち、粘土は崖のように立ちます。いちばん下の岩盤は掘れません。深い穴の底には水がわきます</dd>
-        <dt className="font-medium text-gray-900">キーボード</dt><dd>WASD/矢印 移動、Shift 走る、スペース ジャンプ、F 掘る、G 盛る、1/2/3 か R で掘るはばを変える、画面をクリックするとマウスで視点(左クリック 掘る・右クリック 盛る、Esc で解除)、Q/E でも回せる、ホイールで寄る・引く。掘る場所は画面の真ん中の印です</dd>
-        <dt className="font-medium text-gray-900">ゲームパッド</dt><dd>左スティック 移動、右スティック 視点、RT 掘る、LT 盛る、A ジャンプ、B 走る、X/RB/LB 掘るはば、スタートボタン はじめる</dd>
-        <dt className="font-medium text-gray-900">スマホ</dt><dd>左半分に指を置いて移動、右半分をなぞると視点、右下の「掘る」「盛る」を押している間だけ掘ったり盛ったりします</dd>
-        <dt className="font-medium text-gray-900">画質</dt><dd>画質を上げると、舞い上がる砂粒や崩れる砂の量、影、映り込みが増えます。「自動」は動きが重いと解像度と画質を下げます。草や岩の量は次に開いたときから変わります</dd>
-        <dt className="font-medium text-gray-900">保存</dt><dd>掘った地形と見つけたお宝はこのブラウザに自動で保存され、「つづきから」で再開できます</dd>
+        <dt className="font-medium text-gray-900">集めて作る</dt><dd>掘った砂・土・粘土はバッグに、岩を掘ると石、色のついた鉱脈からは鉄・金・水晶が出ます。木を切ると木が手に入ります。持ち物(E)で砂岩ブロック・レンガ・石ブロック・木の板・ガラス・たいまつなどを作り、鉄で鉄のシャベルや大きなバッグも作れます</dd>
+        <dt className="font-medium text-gray-900">建てる</dt><dd>下の列でブロックを選んで右クリックで置き、左クリックでこわすと持ち物に戻ります。ブロックの面をねらうと横や上に積めます。地面に置いたブロックの下の砂は崩れません。夜はたいまつや水晶ランプが光ります</dd>
+        <dt className="font-medium text-gray-900">土の種類</dt><dd>砂はさらさら流れてゆるい坂になり、土は少し立ち、粘土は崖のように立ちます。岩はゆっくりなら掘れますが、いちばん下の岩盤は掘れません。深い穴の底には水がわきます</dd>
+        <dt className="font-medium text-gray-900">キーボード</dt><dd>WASD/矢印 移動、Shift 走る、スペース ジャンプ、1〜0 持つものを選ぶ、E 持ち物とクラフト、V 目線とうしろからの視点の切りかえ、R 掘るはばを変える、F 掘る・こわす、G 盛る・置く。画面をクリックするとマウスで視点(左クリック 掘る・こわす・木を切る、右クリック 盛る・置く、ホイール 持つものを選ぶ、Esc で解除)。ねらう場所は画面の真ん中の印です</dd>
+        <dt className="font-medium text-gray-900">ゲームパッド</dt><dd>左スティック 移動、右スティック 視点、RT 掘る・こわす、LT 盛る・置く、A ジャンプ、B 走る、LB/RB 持つものを選ぶ、X 掘るはば、Y 持ち物、スタートボタン はじめる</dd>
+        <dt className="font-medium text-gray-900">スマホ</dt><dd>左半分に指を置いて移動、右半分をなぞると視点。右下のボタンを押している間だけ掘ったり置いたりします。上の列で持つものを選び、「持ち物」でクラフト、「目線」で視点を切りかえます</dd>
+        <dt className="font-medium text-gray-900">画質</dt><dd>画質を上げると、舞い上がる砂粒や崩れる砂の量、影、映り込み、遠くの地形の細かさが増えます。「自動」は動きが重いと解像度と画質を下げます。草や岩の量は次に開いたときから変わります</dd>
+        <dt className="font-medium text-gray-900">保存</dt><dd>掘った地形、建てたもの、持ち物、見つけたお宝はこのブラウザに自動で保存され、「つづきから」で再開できます</dd>
       </dl>
     </div>
   );

@@ -5,11 +5,12 @@
 //   L    上に乗っている「崩れた土(ばらばらの土)」の厚み
 //   h0   もとの地表の高さ(地層の深さはここから測る)
 //   rock 岩盤の高さ(ここより下は掘れない)
-// 表面の素材(崩れた土・砂・土・粘土・岩盤)ごとに、崩れずにいられる傾き(安息角)が違う。
-// それより急なところは、まわりの低いセルへ少しずつ土が流れ落ちる。
+//   bed  これより下はかたすぎて掘れない
+// 表面の素材(崩れた土・砂・土・粘土・岩)ごとに、崩れずにいられる傾き(安息角)が違う。
+// それより急なところは、まわりの低いセルへ少しずつ土が流れ落ちる。岩は崩れない。
 
 export const CELL = 0.5;
-export const N = 384;
+export const N = 768;
 export const SIZE = N * CELL;
 export const HALF = SIZE / 2;
 /** 地下水とオアシスの水面の高さ */
@@ -19,18 +20,30 @@ export const NT = N / TILE;
 
 export const MAT = { LOOSE: 0, SAND: 1, DIRT: 2, CLAY: 3, ROCK: 4 } as const;
 export type Mat = (typeof MAT)[keyof typeof MAT];
-export const MAT_NAME = ["崩れた土", "砂", "土", "粘土", "岩盤"] as const;
+export const MAT_NAME = ["崩れた土", "砂", "土", "粘土", "岩"] as const;
 /** 隣のセル(0.5m)との高さの差がこれを超えると崩れる。砂は約32度、土は45度、粘土は62度。 */
 const TALUS = [0.31, 0.31, 0.5, 0.94, Infinity];
-/** 掘りやすさ */
-export const HARD = [1.15, 1, 0.7, 0.42, 0];
+/** 掘りやすさ(岩はツルハシでゆっくり) */
+export const HARD = [1.15, 1, 0.7, 0.42, 0.22];
 
 export const SPAWN: [number, number] = [8, 28];
-export const OASIS = { x: -48, z: 42, r: 24 };
+export const OASIS = { x: -88, z: 46, r: 28 };
+/** 岩山(石と鉱石がとれる) */
+export const MOUNT = { x: 112, z: -104, r: 78 };
+/** 赤い谷(粘土が多い) */
+export const CANYON = { x: 92, z: 118, r: 70 };
 export const MESAS = [
   { x: 52, z: -38, r: 16, hgt: 8, name: "太陽の台地" },
   { x: -34, z: -58, r: 11, hgt: 6, name: "風の台地" },
-  { x: 66, z: 58, r: 10, hgt: 7, name: "月の台地" },
+  { x: 40, z: 70, r: 10, hgt: 7, name: "月の台地" },
+  { x: -120, z: -120, r: 14, hgt: 9, name: "星の台地" },
+  { x: -40, z: 150, r: 12, hgt: 7, name: "砂時計の台地" },
+];
+export const REGIONS = [
+  { x: OASIS.x, z: OASIS.z, name: "みどりのオアシス" },
+  { x: MOUNT.x, z: MOUNT.z, name: "けわしい岩山" },
+  { x: CANYON.x, z: CANYON.z, name: "赤い谷" },
+  ...MESAS.map((m) => ({ x: m.x, z: m.z, name: m.name })),
 ];
 
 // ---- ノイズ ----
@@ -66,11 +79,40 @@ function dune(x: number, z: number) {
   return { prof, amp };
 }
 
+/** 岩山の強さ(0〜1) */
+export function mountW(x: number, z: number) {
+  const d = Math.hypot(x - MOUNT.x, z - MOUNT.z) + (fbm(x * 0.02, z * 0.02 + 40, 2) - 0.5) * 40;
+  return smoothstep(MOUNT.r, MOUNT.r * 0.45, d);
+}
+/** 赤い谷の強さ(0〜1) */
+export function canyonW(x: number, z: number) {
+  const d = Math.hypot(x - CANYON.x, z - CANYON.z) + (fbm(x * 0.02 + 70, z * 0.02, 2) - 0.5) * 36;
+  return smoothstep(CANYON.r, CANYON.r * 0.5, d);
+}
+/** 草の生え具合(0〜1) */
+export function greenAt(x: number, z: number) {
+  const od = Math.hypot(x - OASIS.x, z - OASIS.z) + (fbm(x * 0.05, z * 0.05 + 3, 2) - 0.5) * 30;
+  return smoothstep(OASIS.r * 2.4, OASIS.r * 1.1, od);
+}
+function ridge(x: number, z: number) {
+  let s = 0, a = 0.5, f = 1;
+  for (let o = 0; o < 4; o++) { s += (1 - Math.abs(vnoise(x * f, z * f) * 2 - 1)) ** 2 * a; a *= 0.5; f *= 2.1; }
+  return s;
+}
+
 /** 世界のどこでも使える地形の高さ(遠くの景色にも使う)。 */
 export function baseHeight(x: number, z: number) {
+  const mt = mountW(x, z), cn = canyonW(x, z);
   let h = 6 + fbm(x * 0.008 + 3, z * 0.008 - 7, 4) * 9;
   const d = dune(x, z);
-  h += d.prof * d.amp;
+  h += d.prof * d.amp * (1 - mt * 0.85) * (1 - cn * 0.7);
+  // 岩山: とがった尾根
+  h += mt * (4 + ridge(x * 0.018, z * 0.018) * 30);
+  // 赤い谷: 台地を川の跡がけずる
+  if (cn > 0) {
+    const v = Math.abs(fbm(x * 0.011 + 5, z * 0.011 - 2, 3) - 0.5);
+    h += cn * (4 - smoothstep(0.07, 0.015, v) * 9);
+  }
   const od = Math.hypot(x - OASIS.x, z - OASIS.z);
   h += (3.5 - h) * smoothstep(OASIS.r * 2.2, OASIS.r * 0.9, od);
   h -= smoothstep(OASIS.r, 0, od) * 5.5;
@@ -79,6 +121,35 @@ export function baseHeight(x: number, z: number) {
     h += k * m.hgt;
   }
   return h;
+}
+
+// ---- 鉱石 ----
+function hash3(i: number, j: number, k: number) {
+  let h = (Math.imul(i, 374761393) + Math.imul(j, 668265263) + Math.imul(k, 2147483647)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function vnoise3(x: number, y: number, z: number) {
+  const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
+  const fx = sstep(x - i), fy = sstep(y - j), fz = sstep(z - k);
+  const l = (a: number, b: number, t: number) => a + (b - a) * t;
+  const c = (dx: number, dy: number, dz: number) => hash3(i + dx, j + dy, k + dz);
+  return l(
+    l(l(c(0, 0, 0), c(1, 0, 0), fx), l(c(0, 1, 0), c(1, 1, 0), fx), fy),
+    l(l(c(0, 0, 1), c(1, 0, 1), fx), l(c(0, 1, 1), c(1, 1, 1), fx), fy), fz,
+  );
+}
+export const ORE = { NONE: 0, IRON: 1, GOLD: 2, CRYSTAL: 3 } as const;
+export const ORE_NAME = ["", "鉄", "金", "水晶"] as const;
+/** 岩の中の鉱脈。0 なし、1 鉄、2 金、3 水晶 */
+export function oreAt(x: number, y: number, z: number) {
+  const a = vnoise3(x * 0.45, y * 0.45, z * 0.45);
+  if (a > 0.8) return ORE.IRON;
+  const b = vnoise3(x * 0.6 + 31, y * 0.6, z * 0.6 - 17);
+  if (b > 0.86 && y < 14) return ORE.GOLD;
+  const c = vnoise3(x * 0.7 - 9, y * 0.7 + 5, z * 0.7 + 40);
+  if (c > 0.9 && y < 10) return ORE.CRYSTAL;
+  return ORE.NONE;
 }
 /** 台地(岩)の上かどうか */
 export function mesaAt(x: number, z: number) {
@@ -102,8 +173,11 @@ export class Terrain {
   rock = new Float32Array(N * N);
   sandD = new Float32Array(N * N);
   dirtD = new Float32Array(N * N);
-  /** 世界のふち。崩れず、掘れない */
+  bed = new Float32Array(N * N);
+  rock0 = new Float32Array(0);
+  /** 1: 世界のふち(崩れず掘れない)。2: ブロックが乗っている */
   lock = new Uint8Array(N * N);
+  private holdN = new Uint16Array(N * N);
   private active = new Uint8Array(NT * NT);
   private list: number[] = [];
   /** 前に読み出してから地形が変わったタイル */
@@ -121,19 +195,30 @@ export class Terrain {
         const hh = baseHeight(x, z);
         this.h[k] = hh;
         const d = dune(x, z);
+        const mt = mountW(x, z), cn = canyonW(x, z);
         let rd = 2.6 + fbm(x * 0.015 + 20, z * 0.015, 3) * 7;
         rd += (1.6 - rd) * smoothstep(OASIS.r * 1.2, OASIS.r * 0.4, Math.hypot(x - OASIS.x, z - OASIS.z));
+        rd += (Math.max(0, fbm(x * 0.06, z * 0.06 - 8, 2) * 1.3 - 0.45) - rd) * mt;
         const edge = i < 6 || j < 6 || i >= N - 6 || j >= N - 6;
         if (mesaAt(x, z) || edge) rd = 0;
         if (edge) this.lock[k] = 1;
         this.rock[k] = hh - rd;
-        this.sandD[k] = 0.7 + d.prof * d.amp * 0.8 + fbm(x * 0.05, z * 0.05 + 5, 2) * 0.8;
-        this.dirtD[k] = 1 + fbm(x * 0.04 + 11, z * 0.04, 2) * 1.6;
+        this.bed[k] = Math.max(-6, hh - rd - 9 - fbm(x * 0.03, z * 0.03 + 60, 2) * 6);
+        let sd = 0.7 + d.prof * d.amp * 0.8 + fbm(x * 0.05, z * 0.05 + 5, 2) * 0.8;
+        let dd = 1 + fbm(x * 0.04 + 11, z * 0.04, 2) * 1.6;
+        sd += (0.12 - sd) * mt * 0.7;
+        sd += (-0.05 - sd) * cn;
+        dd += ((fbm(x * 0.08, z * 0.08 + 13, 2) - 0.45) * 1.2 - dd) * cn;
+        this.sandD[k] = sd;
+        this.dirtD[k] = dd;
       }
     }
     // 急すぎるところを先に崩しておき、落ち着いた形をもとの地表にする
     this.activateAll();
     for (let it = 0; it < 24 && this.list.length; it++) this.step(0.5);
+    // ここで止める(さわったところだけがまた動く)
+    this.list = [];
+    this.active.fill(0);
     this.dirty.clear();
     this.flows = [];
     this.flowVol = 0;
@@ -142,6 +227,7 @@ export class Terrain {
       this.L[k] = 0;
       if (this.rock[k] > this.h[k]) this.rock[k] = this.h[k];
     }
+    this.rock0 = this.rock.slice();
   }
 
   idx(x: number, z: number) {
@@ -153,7 +239,7 @@ export class Terrain {
   /** 表面の素材 */
   mat(k: number): Mat {
     if (this.L[k] > 0.03) return MAT.LOOSE;
-    if (this.lock[k]) return MAT.SAND;
+    if (this.lock[k] & 1) return MAT.SAND;
     const top = this.h[k] - this.L[k];
     if (top <= this.rock[k] + 0.02) return MAT.ROCK;
     const d = this.h0[k] - top;
@@ -221,7 +307,7 @@ export class Terrain {
 
   private stepTile(t: number, rate: number) {
     const tx = t % NT, tz = (t / NT) | 0;
-    const { h, L, rock, lock } = this;
+    const { h, L, rock, lock, h0 } = this;
     const ex = new Float32Array(8);
     let moved = 0;
     const rev = this.parity === 1;
@@ -233,6 +319,8 @@ export class Terrain {
         const m = this.mat(k);
         const tal = TALUS[m];
         if (tal === Infinity) continue;
+        if (lock[k] & 2) continue;
+        const loose = m === MAT.LOOSE;
         const avail = lock[k] ? L[k] : h[k] - rock[k];
         if (avail <= 1e-4) continue;
         const hc = h[k];
@@ -241,7 +329,11 @@ export class Terrain {
           ex[n] = 0;
           const ni = i + NB[n][0], nj = j + NB[n][1];
           if (ni < 0 || nj < 0 || ni >= N || nj >= N) continue;
-          const e = hc - h[nj * N + ni] - tal * NB[n][2];
+          const nk = nj * N + ni;
+          if (lock[nk] & 2) continue;
+          // 掘られていない地層は、もとの斜面の急さまでは崩れずにいられる
+          const thr = loose ? tal * NB[n][2] : Math.max(tal * NB[n][2], h0[k] - h0[nk]);
+          const e = hc - h[nk] - thr;
           if (e > 0) { ex[n] = e; sum += e; if (e > mx) mx = e; }
         }
         if (sum < 2e-4) continue;
@@ -281,33 +373,50 @@ export class Terrain {
   }
 
   /**
-   * 掘る。中心で amount(m)ほど下げ、まわりはなだらかに。取れた土の体積(m³)を返す。
-   * maxVol を超えて取らない(バッグの空き)。
+   * 掘る。中心で amount(m)ほど下げ、まわりはなだらかに。素材ごとの取れた体積(m³)を返す。
+   * maxSoil を超えて土(崩れた土・砂・土・粘土)を取らない(バッグの空き)。岩は別に数える。
    */
-  dig(x: number, z: number, r: number, amount: number, maxVol: number) {
-    if (maxVol <= 0) return { vol: 0, mat: -1 };
-    const cells: [number, number][] = [];
-    let total = 0, wsum = 0, msum = 0;
-    const { h, L, rock, lock } = this;
-    const ci = this.idx(x, z);
-    const mat = this.mat(ci);
+  dig(x: number, z: number, r: number, amount: number, maxSoil: number) {
+    const vols = [0, 0, 0, 0, 0];
+    const cells: [number, number, number][] = [];
+    let soil = 0;
+    const { h, L, rock, lock, bed } = this;
     this.brush(x, z, r, (k, w) => {
       if (lock[k]) return;
-      const want = Math.min(amount * w * HARD[this.mat(k)], h[k] - rock[k]);
-      if (want <= 0) return;
-      cells.push([k, want]);
-      total += want; wsum += w; msum += w * this.mat(k);
+      const m = this.mat(k);
+      const floor = m === MAT.ROCK ? bed[k] : rock[k];
+      const want = Math.min(amount * w * HARD[m], h[k] - floor);
+      if (want <= 1e-5) return;
+      cells.push([k, want, m]);
+      if (m !== MAT.ROCK) soil += want;
     });
-    let vol = total * CELL * CELL;
-    const s = vol > maxVol ? maxVol / vol : 1;
-    for (const [k, want] of cells) {
+    const s = soil * CELL * CELL > maxSoil ? maxSoil / (soil * CELL * CELL) : 1;
+    for (const [k, want, m] of cells) {
+      if (m === MAT.ROCK) {
+        h[k] -= want; rock[k] = h[k];
+        vols[m] += want * CELL * CELL;
+        continue;
+      }
       const a = want * s;
+      if (a <= 0) continue;
       const fromL = Math.min(L[k], a);
       L[k] -= fromL;
       h[k] -= a;
+      vols[m] += a * CELL * CELL;
     }
-    vol *= s;
-    return { vol, mat: wsum > 0 ? Math.round(msum / wsum) : mat };
+    return vols;
+  }
+
+  /** その範囲のセルにブロックが乗る/どく(崩れず、掘れなくなる) */
+  hold(x0: number, z0: number, x1: number, z1: number, d: 1 | -1) {
+    const i0 = Math.max(0, Math.floor((x0 + HALF) / CELL)), i1 = Math.min(N - 1, Math.ceil((x1 + HALF) / CELL) - 1);
+    const j0 = Math.max(0, Math.floor((z0 + HALF) / CELL)), j1 = Math.min(N - 1, Math.ceil((z1 + HALF) / CELL) - 1);
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const k = j * N + i;
+      this.holdN[k] = Math.max(0, this.holdN[k] + d);
+      if (this.holdN[k]) this.lock[k] |= 2; else this.lock[k] &= ~2;
+    }
+    this.activateCells(i0 - 1, j0 - 1, i1 + 1, j1 + 1);
   }
 
   /** 盛る。中心で amount(m)ほど上げる。置けた体積(m³)を返す。 */
@@ -338,11 +447,12 @@ export class Terrain {
     };
     for (let k = 0; k < N * N; k++) push(Math.round((this.h[k] - this.h0[k]) * 50));
     for (let k = 0; k < N * N; k++) push(Math.round(this.L[k] * 50));
+    for (let k = 0; k < N * N; k++) push(Math.round((this.rock0[k] - this.rock[k]) * 50));
     if (zeros) out.push("~" + zeros.toString(36));
     return out.join(",");
   }
   decode(s: string) {
-    const vals = new Int32Array(N * N * 2);
+    const vals = new Int32Array(N * N * 3);
     let p = 0;
     for (const tok of s.split(",")) {
       if (!tok) continue;
@@ -351,6 +461,7 @@ export class Terrain {
     }
     if (p !== vals.length) return false;
     for (let k = 0; k < N * N; k++) {
+      this.rock[k] = Math.max(this.bed[k], this.rock0[k] - vals[2 * N * N + k] / 50);
       this.L[k] = Math.max(0, vals[N * N + k] / 50);
       this.h[k] = Math.max(this.rock[k], this.h0[k] + vals[k] / 50);
     }
@@ -360,6 +471,9 @@ export class Terrain {
   }
   reset() {
     this.h.set(this.h0);
+    this.rock.set(this.rock0);
+    this.holdN.fill(0);
+    for (let k = 0; k < N * N; k++) this.lock[k] &= 1;
     this.L.fill(0);
     this.list = [];
     this.active.fill(0);
