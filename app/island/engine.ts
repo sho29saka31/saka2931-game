@@ -2,6 +2,9 @@
 import * as THREE from "three";
 import { buildHeights, buildWorld, fbm, sampleHeights, SEG, SIZE, WATER, type Landmark } from "./world";
 import { ColliderGrid, newPlayer, stepPlayer, type PlayerState } from "./player";
+import { Gfx, type GfxInfo } from "../components/gfx";
+import type { QualityPref } from "../components/quality";
+import { edges, readPad } from "../components/pad";
 
 export type Hud = {
   started: boolean; found: number; total: number; time: number; clock: string; part: string;
@@ -16,6 +19,7 @@ export type Handle = {
   look: (dx: number, dy: number) => void;
   setMuted: (m: boolean) => void;
   setHint: (h: boolean) => void;
+  setQuality: (q: QualityPref) => void;
   dispose: () => void;
 };
 
@@ -162,23 +166,25 @@ export function createIsland(
   mini: HTMLCanvasElement | null,
   onHud: (h: Hud) => void,
   onSave: (s: Save) => void,
-  opts: { lowPower: boolean; muted: boolean; hint: boolean },
+  opts: {
+    quality: QualityPref; muted: boolean; hint: boolean;
+    onInfo?: (i: GfxInfo) => void;
+    /** ゲームパッドのスタートボタンで始めるとき(セーブの読み込みは画面側が受け持つ) */
+    onPadStart?: () => void;
+    /** マウスで視点を動かせる状態になったか */
+    onLock?: (locked: boolean) => void;
+  },
 ): Handle {
-  const low = opts.lowPower;
-  const renderer = new THREE.WebGLRenderer({ antialias: !low, powerPreference: "high-performance" });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, low ? 1.25 : 1.75));
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.shadowMap.enabled = !low;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  const cv = renderer.domElement;
-  cv.style.display = "block"; cv.style.width = "100%"; cv.style.height = "100%"; cv.style.touchAction = "none";
-  container.appendChild(cv);
-
   const scene = new THREE.Scene();
   const fog = new THREE.Fog(0xb6dbf5, 90, 520);
   scene.fog = fog;
   const camera = new THREE.PerspectiveCamera(60, 1, 0.2, 3000);
+  const gfx = new Gfx(container, scene, camera, {
+    pref: opts.quality, bloom: { strength: 0.55, radius: 0.6, threshold: 0.95 }, vignette: 0.3, onInfo: opts.onInfo,
+  });
+  const renderer = gfx.renderer;
+  const cv = renderer.domElement;
+  const dens = gfx.density;
 
   // 空
   const skyU = { top: { value: new THREE.Color() }, hor: { value: new THREE.Color() }, sun: { value: new THREE.Vector3(0, 1, 0) }, night: { value: 0 } };
@@ -218,13 +224,15 @@ export function createIsland(
   const hemi = new THREE.HemisphereLight(0xbfdcff, 0x5a6a3a, 1);
   scene.add(hemi);
   const sun = new THREE.DirectionalLight(0xffffff, 2.5);
-  sun.castShadow = !low;
-  sun.shadow.mapSize.set(2048, 2048);
   const sc = sun.shadow.camera;
   sc.left = -60; sc.right = 60; sc.top = 60; sc.bottom = -60; sc.near = 1; sc.far = 400;
   sun.shadow.bias = -0.0006;
   sun.shadow.normalBias = 0.4;
   scene.add(sun, sun.target);
+  gfx.addShadowLight(sun);
+  // 空の映り込み(海やかけらに映す)。時間で空が変わるので、ときどき作り直す
+  const baker = gfx.envBaker(sky, 1500);
+  let env = baker.update();
 
   // 地形
   const heights = buildHeights();
@@ -266,9 +274,10 @@ export function createIsland(
 
   // 海(頂点シェーダーで波を立てる)
   const waterU = { uTime: { value: 0 } };
-  const waterGeo = new THREE.PlaneGeometry(1600, 1600, low ? 90 : 160, low ? 90 : 160);
+  const wseg = dens < 1 ? 90 : dens < 2 ? 160 : 220;
+  const waterGeo = new THREE.PlaneGeometry(1600, 1600, wseg, wseg);
   waterGeo.rotateX(-Math.PI / 2);
-  const waterMat = new THREE.MeshStandardMaterial({ color: 0x2f7fb5, roughness: 0.12, metalness: 0.25, transparent: true, opacity: 0.8 });
+  const waterMat = new THREE.MeshStandardMaterial({ color: 0x2f7fb5, roughness: 0.1, metalness: 0.3, transparent: true, opacity: 0.82, envMap: env, envMapIntensity: 0.9 });
   waterMat.onBeforeCompile = (sh) => {
     sh.uniforms.uTime = waterU.uTime;
     sh.vertexShader = "uniform float uTime;\n" + sh.vertexShader
@@ -294,7 +303,7 @@ export function createIsland(
   const windowMat = new THREE.MeshStandardMaterial({ color: 0x2a3340, emissive: 0xffc46b, emissiveIntensity: 0 });
   const lampMat = new THREE.MeshStandardMaterial({ color: 0xfff2c0, emissive: 0xffd36b, emissiveIntensity: 0.4 });
   const add = (o: THREE.Object3D, cast = true) => {
-    o.traverse((c) => { const m = c as THREE.Mesh; if (m.isMesh) { m.castShadow = cast && !low; m.receiveShadow = true; } });
+    o.traverse((c) => { const m = c as THREE.Mesh; if (m.isMesh) { m.castShadow = cast; m.receiveShadow = true; } });
     scene.add(o);
     return o;
   };
@@ -400,7 +409,7 @@ export function createIsland(
   const col = new THREE.Color();
   const treeColliders: { x: number; z: number; y: number }[] = [];
 
-  const pineN = low ? 500 : 1000, roundN = low ? 350 : 700;
+  const pineN = Math.round(1000 * dens), roundN = Math.round(700 * dens);
   const pineTrunk = new THREE.CylinderGeometry(0.22, 0.35, 3, 6); pineTrunk.translate(0, 1.5, 0);
   const pineTop = new THREE.ConeGeometry(2.2, 4.5, 7); pineTop.translate(0, 4.6, 0);
   const pineTop2 = new THREE.ConeGeometry(1.6, 3.4, 7); pineTop2.translate(0, 6.6, 0);
@@ -438,7 +447,7 @@ export function createIsland(
       k++;
     }
     trunk.count = leaves.count = k;
-    trunk.castShadow = leaves.castShadow = !low;
+    trunk.castShadow = leaves.castShadow = true;
     trunk.receiveShadow = leaves.receiveShadow = true;
     scene.add(trunk, leaves);
   };
@@ -447,7 +456,7 @@ export function createIsland(
   // 木の幹にはぶつかる
   const treeGrid = new ColliderGrid(treeColliders.map((t) => ({ kind: "cyl" as const, x: t.x, z: t.z, r: 0.45, bottom: t.y - 2, top: t.y + 6 })));
 
-  const rockN = low ? 180 : 320;
+  const rockN = Math.round(320 * Math.min(1.6, dens));
   const rocks = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(1, 0), new THREE.MeshStandardMaterial({ color: 0x8d8880, roughness: 1, flatShading: true }), rockN);
   for (let i = 0; i < rockN; i++) {
     let x = 0, z = 0, y = -99;
@@ -457,10 +466,10 @@ export function createIsland(
     m4.compose(p3.set(x, y + s * 0.2, z), q, s3.set(s, s * (0.6 + r() * 0.4), s));
     rocks.setMatrixAt(i, m4);
   }
-  rocks.castShadow = !low; rocks.receiveShadow = true;
+  rocks.castShadow = true; rocks.receiveShadow = true;
   scene.add(rocks);
 
-  const grassN = low ? 3500 : 9000;
+  const grassN = Math.round(9000 * dens);
   const blade = new THREE.BufferGeometry();
   {
     const v: number[] = [], c: number[] = [];
@@ -473,8 +482,28 @@ export function createIsland(
     blade.setAttribute("color", new THREE.Float32BufferAttribute(c, 3));
     blade.computeVertexNormals();
   }
-  const grass = new THREE.InstancedMesh(blade, new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 1 }), grassN);
-  const flowerN = low ? 400 : 900;
+  // 草と木の葉は、頂点シェーダーで風にゆらす
+  const windU = { uTime: { value: 0 } };
+  const sway = (m: THREE.Material, amount: number, from: number) => {
+    m.onBeforeCompile = (sh) => {
+      sh.uniforms.uTime = windU.uTime;
+      sh.vertexShader = "uniform float uTime;\n" + sh.vertexShader.replace("#include <begin_vertex>", `#include <begin_vertex>
+      #ifdef USE_INSTANCING
+        vec2 wp = vec2(instanceMatrix[3].x, instanceMatrix[3].z);
+      #else
+        vec2 wp = vec2(0.0);
+      #endif
+      float wk = max(position.y - ${from.toFixed(2)}, 0.0) * ${amount.toFixed(3)};
+      float ws = sin(uTime * 1.6 + wp.x * 0.13 + wp.y * 0.07) + 0.5 * sin(uTime * 3.1 + wp.x * 0.31);
+      transformed.x += ws * wk;
+      transformed.z += ws * wk * 0.6;`);
+    };
+  };
+  sway(leafMat, 0.035, 3.0);
+  const grassMat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 1 });
+  sway(grassMat, 0.16, 0.0);
+  const grass = new THREE.InstancedMesh(blade, grassMat, grassN);
+  const flowerN = Math.round(900 * dens);
   const flowers = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.16, 0), new THREE.MeshStandardMaterial({ roughness: 0.6 }), flowerN);
   let gk = 0, fk = 0, gt = 0;
   const flowerColors = [0xffffff, 0xffd84a, 0xff7aa8, 0xb48cff, 0xff8a4a];
@@ -523,7 +552,7 @@ export function createIsland(
 
   // 光のかけら
   const crystalGeo = new THREE.OctahedronGeometry(0.65, 0);
-  const crystalMat = new THREE.MeshStandardMaterial({ color: 0xbff6ff, emissive: 0x5fd8ff, emissiveIntensity: 1.6, metalness: 0.2, roughness: 0.15 });
+  const crystalMat = new THREE.MeshStandardMaterial({ color: 0xbff6ff, emissive: 0x5fd8ff, emissiveIntensity: 1.6, metalness: 0.3, roughness: 0.08, envMap: env });
   const glow = glowTex("rgba(220,250,255,1)", "rgba(80,200,255,0.5)");
   const beamTex = (() => {
     const c = document.createElement("canvas"); c.width = 8; c.height = 128;
@@ -557,8 +586,50 @@ export function createIsland(
   scene.add(burst);
   let burstT = 0;
 
+  // 夜のホタル(主人公のまわりだけに出す)
+  const FF = Math.round(260 * Math.min(2, dens));
+  const ffPos = new Float32Array(FF * 3), ffCol = new Float32Array(FF * 3), ffPh = new Float32Array(FF);
+  const ffGeo = new THREE.BufferGeometry();
+  ffGeo.setAttribute("position", new THREE.BufferAttribute(ffPos, 3));
+  ffGeo.setAttribute("color", new THREE.BufferAttribute(ffCol, 3));
+  const fireflies = new THREE.Points(ffGeo, new THREE.PointsMaterial({
+    size: 0.22, vertexColors: true, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false,
+  }));
+  fireflies.frustumCulled = false;
+  scene.add(fireflies);
+  let ffInit = false;
+  const placeFirefly = (i: number, cx: number, cz: number) => {
+    for (let t = 0; t < 6; t++) {
+      const a = Math.random() * Math.PI * 2, d = 4 + Math.random() * 36;
+      const x = cx + Math.cos(a) * d, z = cz + Math.sin(a) * d;
+      const y = sampleHeights(heights, x, z);
+      if (y < 2.4 || y > 34) continue;
+      ffPos[i * 3] = x; ffPos[i * 3 + 1] = y + 0.4 + Math.random() * 2.2; ffPos[i * 3 + 2] = z;
+      ffPh[i] = Math.random() * 100;
+      return;
+    }
+    ffPos[i * 3 + 1] = -100;
+  };
+  const updateFireflies = (night: number, cx: number, cz: number) => {
+    fireflies.visible = night > 0.05;
+    if (!fireflies.visible) { ffInit = false; return; }
+    for (let i = 0; i < FF; i++) {
+      const dx = ffPos[i * 3] - cx, dz = ffPos[i * 3 + 2] - cz;
+      if (!ffInit || dx * dx + dz * dz > 44 * 44) placeFirefly(i, cx, cz);
+      const ph = ffPh[i] + clock;
+      ffPos[i * 3] += Math.sin(ph * 0.7) * 0.012;
+      ffPos[i * 3 + 1] += Math.sin(ph * 1.3) * 0.006;
+      ffPos[i * 3 + 2] += Math.cos(ph * 0.6) * 0.012;
+      const b = night * Math.max(0, Math.sin(ph * 2.2)) ** 3 * 2.6;
+      ffCol[i * 3] = 1.6 * b; ffCol[i * 3 + 1] = 2.2 * b; ffCol[i * 3 + 2] = 0.5 * b;
+    }
+    ffInit = true;
+    ffGeo.attributes.position.needsUpdate = true;
+    ffGeo.attributes.color.needsUpdate = true;
+  };
+
   // 主人公
-  const rig = makeRig(!low);
+  const rig = makeRig(true);
   scene.add(rig.root);
   let player: PlayerState = newPlayer(...world.spawn);
 
@@ -587,21 +658,34 @@ export function createIsland(
 
   const input: Input = { mx: 0, mz: 0, run: false, jump: false };
   let camYaw = Math.PI * 0.25, camPitch = 0.32, camDist = 9;
-  let lastLook = -10;
+  let lastLook = -10, camDistNow = 9;
+  const edge = edges();
   let started = false, done = false, playTime = 0, clock = 0, dayT = 0.3, hintOn = opts.hint;
   let toast: string | null = null, toastT = 0;
   let prevJump = false;
 
   // マウス・指でカメラを回す(左下の移動パッドは React 側で別に処理する)
+  // パソコンでは画面をクリックするとマウスがそのまま視点操作になる(Esc で解除)
   const drags = new Map<number, { x: number; y: number }>();
+  const locked = () => document.pointerLockElement === cv;
   const onDown = (e: PointerEvent) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (e.pointerType === "mouse" && started && !locked()) {
+      try { const r = cv.requestPointerLock() as unknown as Promise<void> | undefined; r?.catch?.(() => {}); } catch { /* 使えない環境ではドラッグで操作 */ }
+    }
     drags.set(e.pointerId, { x: e.clientX, y: e.clientY });
     cv.setPointerCapture(e.pointerId);
   };
+  const onLockMove = (e: MouseEvent) => {
+    if (!locked()) return;
+    look(-e.movementX * 0.28, e.movementY * 0.28);
+  };
+  const onLockChange = () => opts.onLock?.(locked());
+  document.addEventListener("mousemove", onLockMove);
+  document.addEventListener("pointerlockchange", onLockChange);
   const onMove = (e: PointerEvent) => {
     const d = drags.get(e.pointerId);
-    if (!d) return;
+    if (!d || (e.pointerType === "mouse" && locked())) return;
     const k = e.pointerType === "mouse" ? 0.005 : 0.007;
     look(-(e.clientX - d.x) * k * 100, (e.clientY - d.y) * k * 100);
     d.x = e.clientX; d.y = e.clientY;
@@ -622,7 +706,7 @@ export function createIsland(
   const resize = () => {
     const w = container.clientWidth, h = container.clientHeight;
     if (!w || !h) return;
-    renderer.setSize(w, h, false);
+    gfx.resize(w, h);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
   };
@@ -698,24 +782,29 @@ export function createIsland(
     playTime = sv?.time ?? 0;
     done = crystals.every((c) => c.got);
     player = newPlayer(...world.spawn);
-    camYaw = Math.PI * 0.25; camPitch = 0.3; camDist = 9;
+    camYaw = Math.PI * 0.25; camPitch = 0.3; camDist = 9; camDistNow = 9;
+    prevJump = true;
     started = true;
     emit();
   };
 
-  // カメラが地面にめりこまないようにする
-  const camTarget = new THREE.Vector3(), camWant = new THREE.Vector3();
+  // カメラは主人公にしっかりついていく(遅れて離れない)。地面にめりこむときだけ近づける
+  const camTarget = new THREE.Vector3();
+  let camTY = 0;
   const placeCamera = (dt: number, snap = false) => {
-    camTarget.set(player.x, player.y + 1.5, player.z);
+    camTY = snap ? player.y : camTY + (player.y - camTY) * (1 - Math.exp(-dt * 12));
+    camTarget.set(player.x, camTY + 1.5, player.z);
     const cp = Math.cos(camPitch), spch = Math.sin(camPitch);
     let dist = camDist;
-    for (let i = 1; i <= 10; i++) {
-      const t = (i / 10) * camDist;
+    for (let i = 1; i <= 12; i++) {
+      const t = (i / 12) * camDist;
       const x = camTarget.x + Math.sin(camYaw) * cp * t, z = camTarget.z + Math.cos(camYaw) * cp * t, y = camTarget.y + spch * t;
-      if (y < sampleHeights(heights, x, z) + 0.5) { dist = Math.max(1.2, t - camDist / 10); break; }
+      if (y < sampleHeights(heights, x, z) + 0.5) { dist = Math.max(1.2, t - camDist / 12); break; }
     }
-    camWant.set(camTarget.x + Math.sin(camYaw) * cp * dist, camTarget.y + spch * dist, camTarget.z + Math.cos(camYaw) * cp * dist);
-    if (snap) camera.position.copy(camWant); else camera.position.lerp(camWant, 1 - Math.exp(-dt * 10));
+    // ぶつかったらすぐ寄り、離れるときはゆっくり戻す
+    camDistNow = snap || dist < camDistNow ? dist : camDistNow + (dist - camDistNow) * (1 - Math.exp(-dt * 3));
+    const dd = camDistNow;
+    camera.position.set(camTarget.x + Math.sin(camYaw) * cp * dd, camTarget.y + spch * dd, camTarget.z + Math.cos(camYaw) * cp * dd);
     const ground = sampleHeights(heights, camera.position.x, camera.position.z);
     camera.position.y = Math.max(camera.position.y, ground + 0.4, ground < WATER ? WATER + 0.35 : -99);
     camera.lookAt(camTarget);
@@ -747,7 +836,7 @@ export function createIsland(
     rig.glider.visible = p.gliding;
   };
 
-  let raf = 0, last = performance.now(), hudT = 0, miniT = 0, saveT = 0;
+  let raf = 0, last = performance.now(), hudT = 0, miniT = 0, saveT = 0, envT = 0;
   const loop = (now: number) => {
     raf = requestAnimationFrame(loop);
     const dt = Math.min((now - last) / 1000, 1 / 20);
@@ -755,11 +844,21 @@ export function createIsland(
     clock += dt;
     dayT = (dayT + dt / DAY) % 1;
 
+    const pad = readPad();
+    let mx = input.mx, mz = input.mz, run = input.run, jump = input.jump;
+    if (pad) {
+      if (Math.abs(pad.lx) + Math.abs(pad.ly) > 0) { mx = pad.lx; mz = -pad.ly; }
+      if (pad.left || pad.right || pad.up || pad.down) { mx = (pad.right ? 1 : 0) - (pad.left ? 1 : 0); mz = (pad.up ? 1 : 0) - (pad.down ? 1 : 0); }
+      run = run || pad.b || pad.rt > 0.3 || Math.hypot(pad.lx, pad.ly) > 0.92;
+      jump = jump || pad.a;
+      if (pad.rx || pad.ry) look(-pad.rx * 240 * dt, pad.ry * 150 * dt);
+      if (edge("start", pad.start || pad.a) && !started) opts.onPadStart?.();
+    }
     if (started) {
       if (!done) playTime += dt;
-      const jumpPressed = input.jump && !prevJump;
-      prevJump = input.jump;
-      const ev = stepPlayer(player, { mx: input.mx, mz: input.mz, run: input.run, jumpPressed, jumpHeld: input.jump, camYaw }, dt, heights, grid);
+      const jumpPressed = jump && !prevJump;
+      prevJump = jump;
+      const ev = stepPlayer(player, { mx, mz, run, jumpPressed, jumpHeld: jump, camYaw }, dt, heights, grid);
       // 木の幹
       for (const t of treeGrid.near(player.x, player.z)) {
         if (t.kind !== "cyl" || player.y > t.top || player.y + 1.8 < t.bottom) continue;
@@ -768,14 +867,15 @@ export function createIsland(
       }
       if (ev === "jump") sound.jump();
       if (ev === "splash") sound.splash();
-      // 動いているときは、カメラをゆっくり背中側へ回す
-      const mag = Math.hypot(input.mx, input.mz);
-      if ((mag > 0.1 || player.gliding) && clock - lastLook > 1.5) {
+      // 前へ進んでいるときと滑空中だけ、カメラをゆっくり背中側へ回す。
+      // 横歩きや手前へ歩くとき、自分で視点を動かした直後は回さない
+      const forward = mz > 0.35 && Math.abs(mx) < 0.5;
+      if ((forward || player.gliding) && clock - lastLook > 2.2 && !locked()) {
         const behind = player.yaw + Math.PI;
         let d = behind - camYaw;
         while (d > Math.PI) d -= Math.PI * 2;
         while (d < -Math.PI) d += Math.PI * 2;
-        camYaw += d * Math.min(1, dt * (player.gliding ? 1.2 : 0.5)) * (Math.abs(input.mx) > 0.6 && !player.gliding ? 0.3 : 1);
+        camYaw += d * Math.min(1, dt * (player.gliding ? 1.0 : 0.35));
       }
       // かけらを拾う
       for (const c of crystals) {
@@ -826,6 +926,13 @@ export function createIsland(
     skyU.top.value.copy(mood.top); skyU.hor.value.copy(mood.hor); skyU.sun.value.copy(sunDir); skyU.night.value = night;
     fog.color.copy(mood.hor);
     renderer.setClearColor(mood.hor);
+    // 空の色が変わるので、映り込みも数秒ごとに作り直す(低画質では作り直さない)
+    envT -= dt;
+    if (envT <= 0 && gfx.level !== "low") {
+      envT = gfx.level === "mid" ? 6 : 3;
+      env = baker.update();
+      waterMat.envMap = env; crystalMat.envMap = env;
+    }
     hemi.color.copy(mood.amb); hemi.intensity = mood.hemi;
     const lightDir = elev > -0.05 ? sunDir : sunDir.clone().negate();
     sun.color.copy(mood.light); sun.intensity = mood.li;
@@ -843,6 +950,8 @@ export function createIsland(
     waterMat.color.setRGB(lerp(0.09, 0.18, 1 - night), lerp(0.2, 0.5, 1 - night), lerp(0.35, 0.71, 1 - night));
 
     waterU.uTime.value = clock;
+    windU.uTime.value = clock;
+    updateFireflies(night, started ? player.x : 0, started ? player.z : 0);
     water.position.x = Math.round(camera.position.x / 10) * 10;
     water.position.z = Math.round(camera.position.z / 10) * 10;
     for (const r0 of rotors) r0.rotation.z += dt * 0.8;
@@ -854,7 +963,7 @@ export function createIsland(
     }
     for (const c of clouds) { c.position.x += dt * 2.5; if (c.position.x > 500) c.position.x = -500; }
 
-    renderer.render(scene, camera);
+    gfx.render(dt);
 
     hudT -= dt; miniT -= dt; saveT -= dt;
     if (hudT <= 0) { hudT = 0.1; emit(); }
@@ -871,6 +980,7 @@ export function createIsland(
     look,
     setMuted: (m) => sound.setMuted(m),
     setHint: (h) => { hintOn = h; emit(); },
+    setQuality: (q) => gfx.setPref(q),
     dispose: () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
@@ -880,6 +990,9 @@ export function createIsland(
       cv.removeEventListener("pointerup", onUp);
       cv.removeEventListener("pointercancel", onUp);
       cv.removeEventListener("wheel", onWheel);
+      document.removeEventListener("mousemove", onLockMove);
+      document.removeEventListener("pointerlockchange", onLockChange);
+      if (locked()) document.exitPointerLock();
       scene.traverse((o) => {
         const m = o as THREE.Mesh;
         if (m.geometry) m.geometry.dispose();
@@ -890,8 +1003,8 @@ export function createIsland(
           x.dispose();
         }
       });
-      renderer.dispose();
-      cv.remove();
+      baker.dispose();
+      gfx.dispose();
     },
   };
 }
