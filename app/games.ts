@@ -4,6 +4,7 @@ export const categories = [
   { id: "3d", name: "3D" },
   { id: "puzzle", name: "パズル" },
   { id: "brain", name: "頭を使う" },
+  { id: "escape", name: "脱出ゲーム" },
   { id: "speed", name: "反射・スピード" },
   { id: "play", name: "ひと息つく" },
 ];
@@ -24,6 +25,9 @@ export const games: Game[] = [
   { slug: "reversi", category: "brain", name: "リバーシ", description: "石をはさんで裏返す陣取り。3段階の強さのCPUと対戦" },
   { slug: "crossword", category: "brain", name: "クロスワード", description: "カギをヒントに、ひらがなでマスを埋める。全8問" },
   { slug: "tictactoe", category: "brain", name: "三目並べ", description: "CPUと対戦。かなり強いので、引き分けが目標" },
+  { slug: "escape-easy", category: "escape", name: "リビングからの脱出(初級)", description: "家のリビングに閉じこめられた。家具を調べ、鍵と暗号を見つけて玄関から出る" },
+  { slug: "escape-normal", category: "escape", name: "キッチンとダイニングからの脱出(中級)", description: "冷蔵庫、流し、換気扇、カレンダー。2つの部屋の手がかりをつなげて出口を開ける" },
+  { slug: "escape-hard", category: "escape", name: "古い一軒家からの脱出(上級)", description: "電気の止まった一軒家。寝室・洗面所・書斎・廊下を行き来し、鍵と暗証番号で玄関を開ける" },
   { slug: "reaction", category: "speed", name: "反応速度テスト", description: "色が変わった瞬間にクリックして、ミリ秒で測る" },
   { slug: "whack", category: "speed", name: "もぐらたたき", description: "出てきたもぐらを30秒でできるだけたたく" },
   { slug: "color", category: "speed", name: "色当てチャレンジ", description: "文字の意味ではなく、文字の色を答える" },
