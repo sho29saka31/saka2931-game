@@ -2,19 +2,30 @@
 import * as THREE from "three";
 import { N, ROAD_HALF, track, WALL, nearest } from "./track";
 import { aiControl, BOOST_TOP, collideCars, LAPS, lapCheck, makeCar, stepCar, type CarState, type Control } from "./physics";
+import { Gfx, type GfxInfo } from "../components/gfx";
+import type { QualityPref } from "../components/quality";
+import { edges, readPad } from "../components/pad";
 
 export type Phase = "ready" | "countdown" | "race" | "finish";
 export type Hud = {
   phase: Phase; count: number; lap: number; pos: number; cars: number; time: number;
   speed: number; boost: number; boosting: boolean; drifting: boolean; lastLap: number | null; bestLap: number | null;
-  wrong: boolean; place: number; total: number;
+  wrong: boolean; place: number; total: number; turbo: boolean; driftReady: boolean; pad: boolean;
 };
-export type Input = { up: boolean; down: boolean; left: boolean; right: boolean; drift: boolean; boost: boolean };
+/** steer / gas / brake はスマホの指やゲームパッド以外のアナログ入力(-1〜1、0〜1)。 */
+export type Input = {
+  up: boolean; down: boolean; left: boolean; right: boolean; drift: boolean; boost: boolean;
+  steer: number; gas: number; brake: number;
+};
+export type CamMode = "chase" | "far" | "hood";
+export const CAM_LABEL: Record<CamMode, string> = { chase: "うしろ", far: "うしろ(遠め)", hood: "運転席" };
 export type Handle = {
   input: Input;
   start: () => void;
   setMuted: (m: boolean) => void;
   setAutoAccel: (a: boolean) => void;
+  setQuality: (q: QualityPref) => void;
+  cycleView: () => CamMode;
   dispose: () => void;
 };
 
@@ -118,15 +129,22 @@ function makeSky() {
   return m;
 }
 
-type CarView = { group: THREE.Group; body: THREE.Group; wheels: THREE.Object3D[]; front: THREE.Object3D[]; flame: THREE.Mesh };
+type CarView = {
+  group: THREE.Group; body: THREE.Group; wheels: THREE.Object3D[]; front: THREE.Object3D[];
+  flame: THREE.Mesh; tail: THREE.MeshStandardMaterial;
+};
 
-function makeCarView(color: number, shadows: boolean): CarView {
+function makeCarView(color: number, env: THREE.Texture): CarView {
+  const shadows = true;
   const group = new THREE.Group();
   const body = new THREE.Group();
   group.add(body);
-  const paint = new THREE.MeshStandardMaterial({ color, metalness: 0.55, roughness: 0.32 });
+  // クリアコートのある塗装に、夕焼けの空を映り込ませる
+  const paint = new THREE.MeshPhysicalMaterial({
+    color, metalness: 0.5, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.05, envMap: env, envMapIntensity: 1.15,
+  });
   const dark = new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.7 });
-  const glass = new THREE.MeshStandardMaterial({ color: 0x18222e, metalness: 0.9, roughness: 0.12 });
+  const glass = new THREE.MeshStandardMaterial({ color: 0x18222e, metalness: 0.9, roughness: 0.08, envMap: env, envMapIntensity: 1.5 });
   const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number) => {
     const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y, z);
@@ -142,15 +160,15 @@ function makeCarView(color: number, shadows: boolean): CarView {
   add(new THREE.BoxGeometry(0.12, 0.32, 0.12), dark, -0.7, 1.0, -2.05);
   add(new THREE.BoxGeometry(0.12, 0.32, 0.12), dark, 0.7, 1.0, -2.05);
   add(new THREE.BoxGeometry(2.1, 0.08, 0.5), paint, 0, 1.18, -2.1);
-  const head = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xfff3d6, emissiveIntensity: 2 });
-  const tail = new THREE.MeshStandardMaterial({ color: 0xff2a2a, emissive: 0xff1a1a, emissiveIntensity: 2.2 });
+  const head = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xfff3d6, emissiveIntensity: 3 });
+  const tail = new THREE.MeshStandardMaterial({ color: 0xff2a2a, emissive: 0xff1a1a, emissiveIntensity: 1.6 });
   add(new THREE.BoxGeometry(0.5, 0.14, 0.06), head, -0.62, 0.7, 2.82);
   add(new THREE.BoxGeometry(0.5, 0.14, 0.06), head, 0.62, 0.7, 2.82);
   add(new THREE.BoxGeometry(0.6, 0.14, 0.06), tail, -0.65, 0.72, -2.22);
   add(new THREE.BoxGeometry(0.6, 0.14, 0.06), tail, 0.65, 0.72, -2.22);
   const wheelGeo = new THREE.CylinderGeometry(0.43, 0.43, 0.38, 18);
   wheelGeo.rotateZ(Math.PI / 2);
-  const rim = new THREE.MeshStandardMaterial({ color: 0x9aa3ad, metalness: 0.8, roughness: 0.3 });
+  const rim = new THREE.MeshStandardMaterial({ color: 0x9aa3ad, metalness: 0.85, roughness: 0.25, envMap: env });
   const rimGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.4, 6);
   rimGeo.rotateZ(Math.PI / 2);
   const wheels: THREE.Object3D[] = [], front: THREE.Object3D[] = [];
@@ -168,13 +186,13 @@ function makeCarView(color: number, shadows: boolean): CarView {
   }
   const flame = new THREE.Mesh(
     new THREE.ConeGeometry(0.26, 1.6, 10, 1, true),
-    new THREE.MeshBasicMaterial({ color: 0x7fd0ff, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }),
+    new THREE.MeshBasicMaterial({ color: 0x7fd0ff, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }),
   );
   flame.rotation.x = -Math.PI / 2;
   flame.position.set(0, 0.55, -3.0);
   flame.visible = false;
   body.add(flame);
-  return { group, body, wheels, front, flame };
+  return { group, body, wheels, front, flame, tail };
 }
 
 /** 夕暮れの音。エンジン音とタイヤの音を WebAudio で作る(ファイルは使わない)。 */
@@ -251,38 +269,31 @@ export function createRace(
   container: HTMLElement,
   mini: HTMLCanvasElement | null,
   onHud: (h: Hud) => void,
-  opts: { lowPower: boolean; muted: boolean },
+  opts: { quality: QualityPref; muted: boolean; onInfo?: (i: GfxInfo) => void },
 ): Handle {
-  const low = opts.lowPower;
-  const renderer = new THREE.WebGLRenderer({ antialias: !low, powerPreference: "high-performance" });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, low ? 1.25 : 1.75));
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
-  renderer.shadowMap.enabled = !low;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.domElement.style.display = "block";
-  renderer.domElement.style.width = "100%";
-  renderer.domElement.style.height = "100%";
-  renderer.domElement.style.touchAction = "none";
-  container.appendChild(renderer.domElement);
-
   const scene = new THREE.Scene();
   scene.fog = new THREE.Fog(FOG, 140, 950);
   scene.background = FOG.clone();
   const camera = new THREE.PerspectiveCamera(62, 1, 0.3, 3500);
-  scene.add(makeSky());
+  const gfx = new Gfx(container, scene, camera, {
+    pref: opts.quality, bloom: { strength: 0.5, radius: 0.55, threshold: 0.9 }, vignette: 0.42, onInfo: opts.onInfo,
+  });
+  const renderer = gfx.renderer;
+  renderer.toneMappingExposure = 1.05;
+  const dens = gfx.density;
+  const sky = makeSky();
+  scene.add(sky);
+  const env = gfx.envFromSky(sky);
 
   const hemi = new THREE.HemisphereLight(0xffd6b0, 0x3b2b52, 1.1);
   scene.add(hemi);
   const sun = new THREE.DirectionalLight(0xffb27a, 2.6);
-  sun.castShadow = !low;
-  sun.shadow.mapSize.set(1024, 1024);
   sun.shadow.camera.left = -45; sun.shadow.camera.right = 45;
   sun.shadow.camera.top = 45; sun.shadow.camera.bottom = -45;
   sun.shadow.camera.near = 1; sun.shadow.camera.far = 260;
   sun.shadow.bias = -0.0008;
   scene.add(sun, sun.target);
+  gfx.addShadowLight(sun);
 
   const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({
     map: canvasTex(128, 128, (g) => {
@@ -309,7 +320,7 @@ export function createRace(
   const sand = new THREE.Mesh(new THREE.RingGeometry(419, 470, 72), new THREE.MeshStandardMaterial({ map: sandTex, roughness: 1 }));
   sand.rotation.x = -Math.PI / 2; sand.position.set(cx, -0.3, cz);
   scene.add(sand);
-  const sea = new THREE.Mesh(new THREE.PlaneGeometry(6000, 6000), new THREE.MeshStandardMaterial({ color: 0x3a5a8c, roughness: 0.18, metalness: 0.35 }));
+  const sea = new THREE.Mesh(new THREE.PlaneGeometry(6000, 6000), new THREE.MeshStandardMaterial({ color: 0x3a5a8c, roughness: 0.12, metalness: 0.5, envMap: env, envMapIntensity: 0.9 }));
   sea.rotation.x = -Math.PI / 2; sea.position.set(cx, -0.6, cz);
   scene.add(sea);
   // 海に映る夕日の光の帯
@@ -340,7 +351,7 @@ export function createRace(
   wallMat.map!.repeat.set(1, 1);
   for (const sgn of [-1, 1]) {
     const w = ribbon(sgn * WALL, sgn * WALL, sgn < 0 ? 1.1 : 0, sgn < 0 ? 0 : 1.1, 4, wallMat);
-    w.castShadow = !low;
+    w.castShadow = true;
     scene.add(w);
   }
   const skirtMat = new THREE.MeshStandardMaterial({ color: 0x8a7f78, roughness: 0.95, side: THREE.DoubleSide });
@@ -377,7 +388,7 @@ export function createRace(
   for (const sgn of [-1, 1]) {
     const pillar = new THREE.Mesh(new THREE.BoxGeometry(1.2, 9, 1.2), gateMat);
     pillar.position.set(sgn * (WALL + 0.8), 4.5, 0);
-    pillar.castShadow = !low;
+    pillar.castShadow = true;
     gate.add(pillar);
   }
   const banner = new THREE.Mesh(new THREE.BoxGeometry(WALL * 2 + 3, 2.2, 0.6), [
@@ -406,7 +417,7 @@ export function createRace(
     const p = track.samples[i].p;
     return Math.hypot(p[0] - x, p[2] - z);
   };
-  const treeCount = low ? 170 : 320;
+  const treeCount = Math.round(320 * dens);
   const trunkGeo = new THREE.CylinderGeometry(0.28, 0.5, 8, 6); trunkGeo.translate(0, 4, 0);
   const crownGeo = new THREE.IcosahedronGeometry(3, 0); crownGeo.scale(1.25, 0.75, 1.25); crownGeo.translate(0, 8.6, 0);
   const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x6b4a33, roughness: 1 }), treeCount);
@@ -427,7 +438,7 @@ export function createRace(
     placed++;
   }
   trunks.count = crowns.count = placed;
-  trunks.castShadow = crowns.castShadow = !low;
+  trunks.castShadow = crowns.castShadow = true;
   scene.add(trunks, crowns);
 
   const mountGeo = new THREE.ConeGeometry(1, 1, 7);
@@ -446,12 +457,13 @@ export function createRace(
   for (let i = 0; i < 6; i++) {
     const step = new THREE.Mesh(new THREE.BoxGeometry(60, 1.2, 2.4), standMat);
     step.position.set(0, 0.6 + i * 1.2, -i * 2.4);
-    step.castShadow = !low; step.receiveShadow = true;
+    step.castShadow = true; step.receiveShadow = true;
     stand.add(step);
   }
   const crowdGeo = new THREE.BoxGeometry(0.6, 0.9, 0.5);
-  const crowd = new THREE.InstancedMesh(crowdGeo, new THREE.MeshStandardMaterial({ roughness: 0.9 }), 180);
-  for (let i = 0; i < 180; i++) {
+  const crowdN = Math.round(180 * Math.min(2, dens));
+  const crowd = new THREE.InstancedMesh(crowdGeo, new THREE.MeshStandardMaterial({ roughness: 0.9 }), crowdN);
+  for (let i = 0; i < crowdN; i++) {
     const row = i % 6;
     m4.makeTranslation(-28 + r() * 56, 1.7 + row * 1.2, -row * 2.4);
     crowd.setMatrixAt(i, m4);
@@ -460,7 +472,7 @@ export function createRace(
   stand.add(crowd);
   const roof = new THREE.Mesh(new THREE.BoxGeometry(62, 0.5, 16), new THREE.MeshStandardMaterial({ color: 0xc2410c, roughness: 0.6 }));
   roof.position.set(0, 11, -6);
-  roof.castShadow = !low;
+  roof.castShadow = true;
   stand.add(roof);
   const sAt = track.samples[N - 40];
   stand.position.set(sAt.p[0] - sAt.r[0] * (WALL + 14), sAt.p[1], sAt.p[2] - sAt.r[2] * (WALL + 14));
@@ -476,7 +488,19 @@ export function createRace(
     cars.push(makeCar(1, 1, true), makeCar(0, 0, false, -3, 0.985), makeCar(0, 1, false, 2.5, 0.97), makeCar(1, 0, false, 0, 0.955));
   };
   reset();
-  for (let i = 0; i < 4; i++) { const v = makeCarView(colors[i], !low); views.push(v); scene.add(v.group); }
+  for (let i = 0; i < 4; i++) { const v = makeCarView(colors[i], env); views.push(v); scene.add(v.group); }
+  /** 描画用の位置。物理は 1/120 秒きざみで進め、描くときは前後の状態をなめらかにつなぐ。 */
+  type Pose = { x: number; y: number; z: number; h: number };
+  const prev: Pose[] = cars.map((c) => ({ x: c.x, y: c.y, z: c.z, h: c.h }));
+  const rp: Pose[] = cars.map((c) => ({ x: c.x, y: c.y, z: c.z, h: c.h }));
+  const savePrev = () => cars.forEach((c, i) => { prev[i].x = c.x; prev[i].y = c.y; prev[i].z = c.z; prev[i].h = c.h; });
+  const blendPoses = (a: number) => cars.forEach((c, i) => {
+    const p = prev[i], o = rp[i];
+    o.x = p.x + (c.x - p.x) * a; o.y = p.y + (c.y - p.y) * a; o.z = p.z + (c.z - p.z) * a;
+    let dh = c.h - p.h;
+    if (dh > Math.PI) dh -= Math.PI * 2; else if (dh < -Math.PI) dh += Math.PI * 2;
+    o.h = p.h + dh * a;
+  });
 
   // タイヤの煙
   const smokeTex = canvasTex(64, 64, (g) => {
@@ -485,7 +509,8 @@ export function createRace(
     g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
   }, false);
   const smoke: { s: THREE.Sprite; life: number; vx: number; vz: number }[] = [];
-  for (let i = 0; i < 60; i++) {
+  const smokeN = Math.round(60 * Math.min(2, dens));
+  for (let i = 0; i < smokeN; i++) {
     const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: smokeTex, transparent: true, depthWrite: false, color: 0xe8ddd8 }));
     s.visible = false;
     scene.add(s);
@@ -499,54 +524,160 @@ export function createRace(
     p.vx = (Math.random() - 0.5) * 2; p.vz = (Math.random() - 0.5) * 2;
   };
 
+  // タイヤの跡(ドリフト中に後輪から路面へ残す)
+  const SK = Math.round(900 * Math.min(2, dens));
+  const skidGeo = new THREE.PlaneGeometry(0.34, 1);
+  skidGeo.rotateX(-Math.PI / 2);
+  const skids = new THREE.InstancedMesh(skidGeo, new THREE.MeshBasicMaterial({
+    color: 0x0b0b0d, transparent: true, opacity: 0.45, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  }), SK);
+  skids.frustumCulled = false;
+  {
+    const zero = new THREE.Matrix4().makeScale(0, 0, 0);
+    for (let i = 0; i < SK; i++) skids.setMatrixAt(i, zero);
+  }
+  scene.add(skids);
+  let skidNext = 0;
+  const lastMark: (THREE.Vector3 | null)[] = new Array(cars.length * 2).fill(null);
+  const UP = new THREE.Vector3(0, 1, 0);
+  const mark = (k: number, x: number, y: number, z: number) => {
+    const pm = lastMark[k];
+    if (!pm) { lastMark[k] = new THREE.Vector3(x, y, z); return; }
+    const dx = x - pm.x, dz = z - pm.z, len = Math.hypot(dx, dz);
+    if (len < 0.3) return;
+    if (len < 4) {
+      m4.compose(p3.set((x + pm.x) / 2, y, (z + pm.z) / 2), q.setFromAxisAngle(UP, Math.atan2(dx, dz)), sc.set(1, 1, len + 0.05));
+      skids.setMatrixAt(skidNext++ % SK, m4);
+      skids.instanceMatrix.needsUpdate = true;
+    }
+    pm.set(x, y, z);
+  };
+
+  // 壁をこすったときの火花
+  const SPN = Math.round(240 * Math.min(2, dens));
+  const spPos = new Float32Array(SPN * 3), spCol = new Float32Array(SPN * 3), spVel = new Float32Array(SPN * 3), spLife = new Float32Array(SPN);
+  const spGeo = new THREE.BufferGeometry();
+  spGeo.setAttribute("position", new THREE.BufferAttribute(spPos, 3));
+  spGeo.setAttribute("color", new THREE.BufferAttribute(spCol, 3));
+  const sparks = new THREE.Points(spGeo, new THREE.PointsMaterial({
+    size: 0.28, vertexColors: true, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false,
+  }));
+  sparks.frustumCulled = false;
+  scene.add(sparks);
+  let spNext = 0;
+  const spark = (x: number, y: number, z: number, vx: number, vz: number, n: number) => {
+    for (let k = 0; k < n; k++) {
+      const i = spNext++ % SPN;
+      spPos[i * 3] = x; spPos[i * 3 + 1] = y; spPos[i * 3 + 2] = z;
+      spVel[i * 3] = vx * 0.6 + (Math.random() - 0.5) * 8;
+      spVel[i * 3 + 1] = 2 + Math.random() * 6;
+      spVel[i * 3 + 2] = vz * 0.6 + (Math.random() - 0.5) * 8;
+      spLife[i] = 0.5 + Math.random() * 0.5;
+    }
+  };
+  const updateSparks = (dt: number) => {
+    for (let i = 0; i < SPN; i++) {
+      if (spLife[i] <= 0) { spCol[i * 3] = spCol[i * 3 + 1] = spCol[i * 3 + 2] = 0; continue; }
+      spLife[i] -= dt * 1.8;
+      spVel[i * 3 + 1] -= 22 * dt;
+      spPos[i * 3] += spVel[i * 3] * dt; spPos[i * 3 + 1] += spVel[i * 3 + 1] * dt; spPos[i * 3 + 2] += spVel[i * 3 + 2] * dt;
+      const l = Math.max(0, spLife[i]);
+      spCol[i * 3] = 3.4 * l; spCol[i * 3 + 1] = 1.5 * l; spCol[i * 3 + 2] = 0.4 * l;
+    }
+    spGeo.attributes.position.needsUpdate = true;
+    spGeo.attributes.color.needsUpdate = true;
+  };
+
   const sound = new Sound();
   sound.muted = opts.muted;
 
-  const input: Input = { up: false, down: false, left: false, right: false, drift: false, boost: false };
+  const input: Input = { up: false, down: false, left: false, right: false, drift: false, boost: false, steer: 0, gas: 0, brake: 0 };
+  const edge = edges();
+  let padOn = false;
   let autoAccel = false;
   let phase: Phase = "ready";
   let count = 3, time = 0, clock = 0, shake = 0, wrongT = 0, hudT = 0, miniT = 0;
   let bestLap: number | null = null;
   let place = 0;
+  let kbSteer = 0, braking = false, blur = 0;
+  let view: CamMode = "chase";
+  const VIEWS: CamMode[] = ["chase", "far", "hood"];
+  const cycleView = () => {
+    view = VIEWS[(VIEWS.indexOf(view) + 1) % VIEWS.length];
+    views[0].group.visible = view !== "hood";
+    placeCamera(true, 0);
+    return view;
+  };
 
-  const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
+  // カメラは車にしっかりついていき、向きだけをなめらかに追いかける(速いほど遅れて離れる、ということがない)
+  const camDir = new THREE.Vector2(0, 1), camLook = new THREE.Vector3();
+  let camY = 0;
   const placeCamera = (snap: boolean, dt: number) => {
-    const c = cars[0];
-    const fx = Math.sin(c.h), fz = Math.cos(c.h);
+    const c = cars[0], p = rp[0];
+    const fx = Math.sin(p.h), fz = Math.cos(p.h);
     const sp = Math.hypot(c.vx, c.vz);
     const vx = sp > 4 ? c.vx / sp : fx, vz = sp > 4 ? c.vz / sp : fz;
-    const dx = fx * 0.6 + vx * 0.4, dz = fz * 0.6 + vz * 0.4;
+    const wv = c.drifting ? 0.6 : 0.3;
+    let dx = fx * (1 - wv) + vx * wv, dz = fz * (1 - wv) + vz * wv;
     const dl = Math.hypot(dx, dz) || 1;
-    const back = 8.5 + Math.min(sp, 90) * 0.02;
-    const want = new THREE.Vector3(c.x - (dx / dl) * back, c.y + 3.3, c.z - (dz / dl) * back);
-    const look = new THREE.Vector3(c.x + fx * 5, c.y + 1.3, c.z + fz * 5);
-    if (snap) { camPos.copy(want); camLook.copy(look); }
+    dx /= dl; dz /= dl;
+    if (snap) { camDir.set(dx, dz); camY = p.y; }
     else {
-      camPos.lerp(want, 1 - Math.exp(-dt * 7));
-      camLook.lerp(look, 1 - Math.exp(-dt * 12));
+      const k = 1 - Math.exp(-dt * (view === "hood" ? 30 : 7));
+      camDir.x += (dx - camDir.x) * k; camDir.y += (dz - camDir.y) * k;
+      camDir.normalize();
+      camY += (p.y - camY) * (1 - Math.exp(-dt * 8));
     }
-    camera.position.copy(camPos);
+    let fov: number;
+    if (view === "hood") {
+      camera.position.set(p.x + fx * 0.3, p.y + 1.28, p.z + fz * 0.3);
+      camLook.set(p.x + camDir.x * 30, p.y + 1.0, p.z + camDir.y * 30);
+      fov = 68 + Math.min(sp, 90) * 0.12 + (c.boosting ? 6 : 0);
+    } else {
+      const far = view === "far";
+      const back = far ? 11.5 + Math.min(sp, 90) * 0.03 : 6.8 + Math.min(sp, 90) * 0.022;
+      const up = far ? 4.6 : 2.6;
+      camera.position.set(p.x - camDir.x * back, camY + up, p.z - camDir.y * back);
+      const lx = camDir.x * 0.5 + fx * 0.5, lz = camDir.y * 0.5 + fz * 0.5;
+      camLook.set(p.x + lx * 6, p.y + (far ? 1.4 : 1.2), p.z + lz * 6);
+      fov = (far ? 58 : 62) + Math.min(sp, 90) * 0.17 + (c.boosting ? 7 : c.turbo > 0 ? 4 : 0);
+    }
     if (shake > 0) camera.position.add(new THREE.Vector3((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake));
     camera.lookAt(camLook);
-    const fov = 62 + Math.min(sp, 90) * 0.17 + (c.boosting ? 7 : 0);
-    camera.fov += (fov - camera.fov) * Math.min(1, dt * 4);
+    camera.fov = snap ? fov : camera.fov + (fov - camera.fov) * Math.min(1, dt * 4);
     camera.updateProjectionMatrix();
   };
 
   const syncViews = (dt: number) => {
     cars.forEach((c, i) => {
-      const v = views[i];
-      v.group.position.set(c.x, c.y, c.z);
-      v.group.rotation.set(0, c.h, 0);
+      const v = views[i], p = rp[i];
+      v.group.position.set(p.x, p.y, p.z);
+      v.group.rotation.set(0, p.h, 0);
       v.body.rotation.set(c.pitch * 0.6, 0, Math.max(-0.08, Math.min(0.08, -c.lat * 0.006 + c.steer * c.fwd * 0.0008)));
       for (const w of v.wheels) w.rotation.x += (c.fwd / 0.43) * dt;
       for (const f of v.front) f.rotation.y = -c.steer * 0.45;
-      v.flame.visible = c.boosting;
-      if (c.boosting) v.flame.scale.set(1, 0.8 + Math.random() * 0.6, 1);
+      const turbo = c.turbo > 0 && !c.boosting;
+      v.flame.visible = c.boosting || turbo;
+      if (v.flame.visible) {
+        (v.flame.material as THREE.MeshBasicMaterial).color.setRGB(...(c.boosting ? [0.7, 1.9, 3.4] : [3.4, 1.5, 0.35]) as [number, number, number]);
+        v.flame.scale.set(1, (c.boosting ? 0.8 : 0.6) + Math.random() * 0.6, 1);
+      }
+      v.tail.emissiveIntensity = i === 0 && braking ? 5 : 1.6;
+      const fx = Math.sin(p.h), fz = Math.cos(p.h);
+      const sliding = c.drifting || (!c.off && Math.abs(c.lat) > 5 && Math.abs(c.fwd) > 10);
+      for (const side of [-1, 1]) {
+        const k = i * 2 + (side > 0 ? 1 : 0);
+        if (sliding) mark(k, p.x - fx * 1.45 + fz * side * 0.95, p.y + 0.07, p.z - fz * 1.45 - fx * side * 0.95);
+        else lastMark[k] = null;
+      }
       if ((c.drifting || (c.off && Math.abs(c.fwd) > 15)) && Math.random() < 0.7) {
-        const bx = c.x - Math.sin(c.h) * 1.6, bz = c.z - Math.cos(c.h) * 1.6;
+        const bx = p.x - fx * 1.6, bz = p.z - fz * 1.6;
         const side = Math.random() < 0.5 ? -1 : 1;
-        puff(bx - Math.cos(c.h) * side, c.y, bz + Math.sin(c.h) * side);
+        puff(bx - Math.cos(p.h) * side, p.y, bz + Math.sin(p.h) * side);
+      }
+      if (c.wall !== 0 && Math.abs(c.fwd) > 8) {
+        const s = track.samples[c.idx];
+        spark(p.x + s.r[0] * c.wall * 1.1, p.y + 0.5, p.z + s.r[2] * c.wall * 1.1, c.vx, c.vz, Math.min(6, 1 + Math.floor(Math.abs(c.fwd) / 15)));
       }
     });
     for (const p of smoke) {
@@ -558,6 +689,7 @@ export function createRace(
       (p.s.material as THREE.SpriteMaterial).opacity = Math.max(0, p.life * 0.55);
       if (p.life <= 0) p.s.visible = false;
     }
+    updateSparks(dt);
   };
 
   // ミニマップ
@@ -597,13 +729,14 @@ export function createRace(
       phase, count, lap: Math.min(LAPS, Math.max(1, Math.floor(c.raw / N) + 1)), pos: rank(), cars: cars.length,
       time, speed: Math.round(Math.max(0, c.fwd) * 3.6), boost: c.boostMeter, boosting: c.boosting, drifting: c.drifting,
       lastLap: c.laps.length ? c.laps[c.laps.length - 1] : null, bestLap, wrong: wrongT > 1.2, place, total: c.finished ? c.finishTime : 0,
+      turbo: c.turbo > 0 && !c.boosting, driftReady: c.drifting && c.driftT > 0.7, pad: padOn,
     });
   };
 
   const resize = () => {
     const w = container.clientWidth, h = container.clientHeight;
     if (!w || !h) return;
-    renderer.setSize(w, h, false);
+    gfx.resize(w, h);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
   };
@@ -615,41 +748,69 @@ export function createRace(
     sound.init();
     sound.ctx?.resume().catch(() => {});
     reset();
-    phase = "countdown"; count = 3; time = 0; clock = 0; place = 0; wrongT = 0;
+    savePrev(); blendPoses(1);
+    for (let k = 0; k < lastMark.length; k++) lastMark[k] = null;
+    phase = "countdown"; count = 3; time = 0; clock = 0; place = 0; wrongT = 0; kbSteer = 0;
     sound.beep(440);
     placeCamera(true, 0);
     emit();
   };
 
+  const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+  /** スティックの細かい動きでふらつかないよう、中央付近をおだやかにする。 */
+  const curve = (x: number) => Math.sign(x) * (0.4 * Math.abs(x) + 0.6 * x * x);
+
+  const STEP = 1 / 120;
+  let acc = 0;
   let raf = 0, last = performance.now(), orbit = 0;
   const loop = (now: number) => {
     raf = requestAnimationFrame(loop);
-    const dt = Math.min((now - last) / 1000, 1 / 20);
+    const dt = Math.min((now - last) / 1000, 1 / 15);
     last = now;
     clock += dt;
     const me = cars[0];
 
+    // 入力: キーボードは押した長さで少しずつ切れ、離すとすばやく戻る
+    const pad = readPad();
+    padOn = !!pad;
+    const kb = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+    const rate = kb === 0 || (kbSteer !== 0 && Math.sign(kb) !== Math.sign(kbSteer)) ? 8 : 3.4;
+    kbSteer += clamp(kb - kbSteer, -rate * dt, rate * dt);
+    const padSteer = pad ? curve(pad.lx) + (pad.right ? 1 : 0) - (pad.left ? 1 : 0) : 0;
+    const steer = clamp(kbSteer + input.steer + padSteer, -1, 1);
+    const brake = Math.max(input.down ? 1 : 0, input.brake, pad ? pad.lt : 0, pad?.down ? 1 : 0);
+    const gas = Math.max(input.up ? 1 : 0, input.gas, pad ? pad.rt : 0, pad?.up ? 1 : 0, autoAccel && brake < 0.1 ? 1 : 0);
+    const drift = input.drift || !!pad?.a || !!pad?.rb;
+    const boost = input.boost || !!pad?.b || !!pad?.x || !!pad?.lb;
+    braking = brake > 0.1 && me.fwd > 1;
+    if (pad) {
+      if (edge("start", pad.start) && (phase === "ready" || phase === "finish")) start();
+      if (edge("view", pad.y)) cycleView();
+    }
+
     if (phase === "countdown") {
-      const prev = Math.ceil(count);
+      const prevC = Math.ceil(count);
       count -= dt;
-      if (Math.ceil(count) !== prev && count > 0) sound.beep(440);
+      if (Math.ceil(count) !== prevC && count > 0) sound.beep(440);
       if (count <= 0) { phase = "race"; count = 0; sound.beep(880, 0.35); }
     }
     if (phase === "race" || phase === "finish") {
       if (phase === "race") time += dt;
       const lead = me.raw;
-      const accel = input.up || (autoAccel && !input.down);
       const pc: Control = me.finished
         ? aiControl(me, clock, lead)
-        : { throttle: accel ? 1 : 0, brake: input.down ? 1 : 0, steer: (input.right ? 1 : 0) - (input.left ? 1 : 0), drift: input.drift, boost: input.boost };
-      const SUB = 2;
-      for (let k = 0; k < SUB; k++) {
-        const h = stepCar(me, pc, dt / SUB);
+        : { throttle: gas, brake, steer, drift, boost };
+      acc = Math.min(acc + dt, 0.1);
+      while (acc >= STEP) {
+        acc -= STEP;
+        savePrev();
+        const h = stepCar(me, pc, STEP);
         if (h > 6) { shake = Math.min(1.2, h / 30); sound.thud(h); }
-        for (let i = 1; i < cars.length; i++) stepCar(cars[i], aiControl(cars[i], clock, lead), dt / SUB);
+        for (let i = 1; i < cars.length; i++) stepCar(cars[i], aiControl(cars[i], clock, lead), STEP);
         const bump = collideCars(cars);
         if (bump > 4) { shake = Math.max(shake, Math.min(0.8, bump / 25)); sound.thud(bump); }
       }
+      blendPoses(acc / STEP);
       for (const c of cars) {
         if (lapCheck(c, time) && c === me) {
           const l = c.laps[c.laps.length - 1];
@@ -674,8 +835,15 @@ export function createRace(
     } else {
       placeCamera(false, dt);
     }
+    views[0].group.visible = view !== "hood" || phase === "ready";
     shake = Math.max(0, shake - dt * 2.5);
     sound.update(me.fwd, me.boosting, me.drifting, phase === "race" || phase === "countdown");
+
+    // 速さに合わせて画面の端を流す
+    const sp = Math.hypot(me.vx, me.vz);
+    const wantBlur = phase === "race" ? clamp((sp - 45) / 45, 0, 1) * 0.7 + (me.boosting ? 0.55 : me.turbo > 0 ? 0.3 : 0) : 0;
+    blur += (wantBlur - blur) * Math.min(1, dt * 5);
+    gfx.blur = blur;
 
     // 影・夕日を車に合わせて動かす
     sun.position.set(me.x + SUN_DIR.x * 120, me.y + 60, me.z + SUN_DIR.z * 120);
@@ -685,7 +853,7 @@ export function createRace(
     glint.rotation.z = Math.atan2(SUN_DIR.x, SUN_DIR.z);
 
     syncViews(dt);
-    renderer.render(scene, camera);
+    gfx.render(dt);
 
     hudT -= dt; miniT -= dt;
     if (hudT <= 0) { hudT = 0.08; emit(); }
@@ -700,6 +868,8 @@ export function createRace(
     start,
     setMuted: (m) => sound.setMuted(m),
     setAutoAccel: (a) => { autoAccel = a; },
+    setQuality: (q) => gfx.setPref(q),
+    cycleView,
     dispose: () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
@@ -714,8 +884,8 @@ export function createRace(
           x.dispose();
         }
       });
-      renderer.dispose();
-      renderer.domElement.remove();
+      env.dispose();
+      gfx.dispose();
     },
   };
 }

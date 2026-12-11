@@ -3,6 +3,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { btn } from "../components/GameShell";
 import { hasWebGL, HoldButton, Stage3D, useIsTouch } from "../components/Stage3D";
 import { useBest } from "../components/useBest";
+import { FpsBadge, QualityMenu } from "../components/QualityMenu";
+import { TouchStick } from "../components/TouchPad";
+import { loadQuality } from "../components/quality";
+import type { GfxInfo } from "../components/gfx";
 import type { Handle, Hud, Save } from "./engine";
 
 const SAVE_KEY = "island-save";
@@ -17,40 +21,6 @@ function loadSave(): Save | null {
     if (v && Array.isArray(v.found) && typeof v.time === "number") return v;
   } catch { /* 壊れた保存データは無視する */ }
   return null;
-}
-
-/** 左下の移動パッド。中心からのずれを -1〜1 で返す(上が前)。 */
-function Joystick({ onMove }: { onMove: (x: number, y: number) => void }) {
-  const base = useRef<HTMLDivElement>(null);
-  const [knob, setKnob] = useState<{ x: number; y: number } | null>(null);
-  const id = useRef<number | null>(null);
-  const R = 46;
-  const update = (e: React.PointerEvent) => {
-    const b = base.current!.getBoundingClientRect();
-    let x = e.clientX - (b.left + b.width / 2), y = e.clientY - (b.top + b.height / 2);
-    const d = Math.hypot(x, y);
-    if (d > R) { x = (x / d) * R; y = (y / d) * R; }
-    setKnob({ x, y });
-    const k = Math.min(1, d / R) < 0.15 ? 0 : 1;
-    onMove((x / R) * k, (-y / R) * k);
-  };
-  const end = () => { id.current = null; setKnob(null); onMove(0, 0); };
-  return (
-    <div
-      ref={base}
-      className="relative h-32 w-32 touch-none select-none rounded-full border-2 border-white/40 bg-black/25"
-      onPointerDown={(e) => { id.current = e.pointerId; e.currentTarget.setPointerCapture(e.pointerId); update(e); }}
-      onPointerMove={(e) => { if (id.current === e.pointerId) update(e); }}
-      onPointerUp={end}
-      onPointerCancel={end}
-      aria-label="移動"
-    >
-      <div
-        className="pointer-events-none absolute left-1/2 top-1/2 h-14 w-14 rounded-full bg-white/70 shadow"
-        style={{ transform: `translate(calc(-50% + ${knob?.x ?? 0}px), calc(-50% + ${knob?.y ?? 0}px))` }}
-      />
-    </div>
-  );
 }
 
 const KEY_DIR: Record<string, [number, number]> = {
@@ -69,11 +39,16 @@ export default function Client() {
   const [best, submitBest] = useBest("island-best", true);
   const touch = useIsTouch();
   const submitted = useRef(false);
+  const [info, setInfo] = useState<GfxInfo | null>(null);
+  const [showFps, setShowFps] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const padStart = useRef<() => void>(() => {});
 
   useEffect(() => {
     setMuted(localStorage.getItem("island-muted") === "1");
     setHint(localStorage.getItem("island-hint") !== "0");
     setSaved(loadSave());
+    setShowFps(localStorage.getItem("game3d-fps") === "1");
   }, []);
 
   useEffect(() => {
@@ -84,9 +59,12 @@ export default function Client() {
       handle.current = createIsland(mount.current, mini.current, setHud, (s) => {
         localStorage.setItem(SAVE_KEY, JSON.stringify(s));
       }, {
-        lowPower: window.matchMedia("(pointer: coarse)").matches,
+        quality: loadQuality(),
         muted: localStorage.getItem("island-muted") === "1",
         hint: localStorage.getItem("island-hint") !== "0",
+        onInfo: setInfo,
+        onPadStart: () => padStart.current(),
+        onLock: setLocked,
       });
       setState("ok");
     }).catch(() => alive && setState("error"));
@@ -137,6 +115,7 @@ export default function Client() {
     handle.current?.start(s);
     setSaved(s);
   }, []);
+  padStart.current = () => { const s = loadSave(); start(!(s && s.found.length > 0)); };
 
   const toggleMute = () => {
     const m = !muted;
@@ -150,7 +129,7 @@ export default function Client() {
     localStorage.setItem("island-hint", h ? "1" : "0");
     handle.current?.setHint(h);
   };
-  const move = (x: number, y: number) => { const h = handle.current; if (h) { h.input.mx = x; h.input.mz = y; h.input.run = Math.hypot(x, y) > 0.92; } };
+  const move = (x: number, y: number) => { const h = handle.current; if (h) { h.input.mx = x; h.input.mz = -y; h.input.run = Math.hypot(x, y) > 0.9; } };
   const jump = (d: boolean) => { if (handle.current) handle.current.input.jump = d; };
   const playing = hud?.started;
 
@@ -184,6 +163,9 @@ export default function Client() {
                   <div className="pointer-events-none absolute inset-x-0 top-1/4 text-center text-lg font-bold text-cyan-100 drop-shadow-[0_1px_4px_rgba(0,0,0,0.8)] sm:text-xl">{hud.toast}</div>
                 )}
                 {hud.gliding && <div className="pointer-events-none absolute inset-x-0 bottom-24 text-center text-xs text-white/80">滑空中(もう一度ジャンプでたたむ)</div>}
+                {!touch && !locked && !hud.done && (
+                  <div className="pointer-events-none absolute inset-x-0 bottom-10 text-center text-[11px] text-white/70">画面をクリックするとマウスで視点を動かせます(Esc で解除)</div>
+                )}
                 {hud.done && !hud.toast && (
                   <div className="absolute inset-x-0 top-1/4 flex flex-col items-center gap-2 text-center text-white">
                     <div className="rounded-xl bg-black/45 px-5 py-3">
@@ -195,7 +177,12 @@ export default function Client() {
                 )}
                 {touch && (
                   <>
-                    <div className="absolute bottom-4 left-4"><Joystick onMove={move} /></div>
+                    <TouchStick
+                      radius={52}
+                      className="absolute bottom-0 left-0 top-28 w-1/2"
+                      hint="左半分に指を置いて移動(大きく動かすと走る)"
+                      onMove={move}
+                    />
                     <div className="absolute bottom-5 right-4">
                       <HoldButton label="ジャンプ" onChange={jump} className="h-20 w-20 text-sm" />
                     </div>
@@ -203,6 +190,7 @@ export default function Client() {
                 )}
               </>
             )}
+            {showFps && info && <FpsBadge fps={info.fps} level={info.level} scale={info.scale} />}
             {state === "ok" && !playing && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/25 px-6 text-center text-white">
                 <div className="text-2xl font-bold sm:text-3xl">ひかりの島</div>
@@ -220,14 +208,21 @@ export default function Client() {
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
         <div className="text-gray-600">ベストクリアタイム <b className="font-mono text-gray-900">{fmt(best)}</b></div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <QualityMenu onChange={(q) => handle.current?.setQuality(q)} />
+          <label className="flex items-center gap-1 text-sm text-gray-700">
+            <input type="checkbox" checked={showFps} onChange={(e) => { setShowFps(e.target.checked); localStorage.setItem("game3d-fps", e.target.checked ? "1" : "0"); }} />
+            FPS
+          </label>
           <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={toggleHint}>{hint ? "ヒントを隠す" : "ヒントを出す"}</button>
           <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={toggleMute}>{muted ? "音を出す" : "音を消す"}</button>
         </div>
       </div>
       <dl className="mt-6 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm text-gray-600">
-        <dt className="font-medium text-gray-900">キーボード</dt><dd>WASD/矢印 移動、Shift 走る、スペース ジャンプ(空中でもう一度押すと滑空)、Q/E またはマウスのドラッグでカメラ、ホイールで寄る・引く</dd>
-        <dt className="font-medium text-gray-900">スマホ</dt><dd>左下のパッドで移動(大きく倒すと走る)、右下でジャンプ。画面をなぞるとカメラが回ります</dd>
+        <dt className="font-medium text-gray-900">キーボード</dt><dd>WASD/矢印 移動、Shift 走る、スペース ジャンプ(長押しで高く、高いところでもう一度押すと滑空)、画面をクリックするとマウスで視点(Esc で解除)、Q/E でも回せる、ホイールで寄る・引く</dd>
+        <dt className="font-medium text-gray-900">ゲームパッド</dt><dd>左スティック 移動(大きく倒すか B/RT で走る)、右スティック 視点、A ジャンプ・滑空、スタートボタン はじめる</dd>
+        <dt className="font-medium text-gray-900">スマホ</dt><dd>画面の左半分のどこかに指を置いて動かすと移動(大きく動かすと走る)、右下でジャンプ、右半分をなぞると視点が回ります</dd>
+        <dt className="font-medium text-gray-900">画質</dt><dd>「自動」は動きが重いと解像度と画質を下げます。木や草の量は次に開いたときから変わります</dd>
         <dt className="font-medium text-gray-900">保存</dt><dd>集めたかけらはこのブラウザに自動で保存され、「つづきから」で再開できます</dd>
       </dl>
     </div>

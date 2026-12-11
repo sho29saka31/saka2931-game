@@ -9,7 +9,13 @@ const STEP = 0.6; // この高さまでの段差は乗り越える
 export type PlayerState = {
   x: number; y: number; z: number; vx: number; vy: number; vz: number; yaw: number;
   onGround: boolean; gliding: boolean; swimming: boolean; speed: number; airT: number;
+  /** ジャンプを少し早めに押しても着地した瞬間に跳べるよう、押した記憶を残す時間 */
+  jumpBuf: number;
+  /** ジャンプで上がっている途中か(ボタンを早く離すと低く跳ぶ) */
+  rising: boolean;
 };
+/** 滑空を始められる、足もとからの高さ */
+export const GLIDE_MIN = 2.6;
 export type PlayerInput = { mx: number; mz: number; run: boolean; jumpPressed: boolean; jumpHeld: boolean; camYaw: number };
 
 /** 置き物を 16 単位の升目で引けるようにする(近くのものだけ調べるため)。 */
@@ -53,7 +59,7 @@ export function groundAt(h: Float32Array, grid: ColliderGrid, x: number, z: numb
 }
 
 export function newPlayer(x: number, y: number, z: number): PlayerState {
-  return { x, y, z, vx: 0, vy: 0, vz: 0, yaw: Math.PI, onGround: true, gliding: false, swimming: false, speed: 0, airT: 0 };
+  return { x, y, z, vx: 0, vy: 0, vz: 0, yaw: Math.PI, onGround: true, gliding: false, swimming: false, speed: 0, airT: 0, jumpBuf: 0, rising: false };
 }
 
 const wrap = (a: number) => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
@@ -81,24 +87,32 @@ export function stepPlayer(p: PlayerState, inp: PlayerInput, dt: number, h: Floa
     p.vx += (tx - p.vx) * Math.min(1, dt * 2.5);
     p.vz += (tz - p.vz) * Math.min(1, dt * 2.5);
   } else {
-    const k = p.onGround ? 14 : p.swimming ? 5 : 3.5;
+    const k = p.onGround ? 14 : p.swimming ? 5 : 6;
     p.vx += (dx * speed * mag - p.vx) * Math.min(1, dt * k);
     p.vz += (dz * speed * mag - p.vz) * Math.min(1, dt * k);
     if (mag > 0.05) p.yaw += wrap(Math.atan2(dx, dz) - p.yaw) * Math.min(1, dt * 12);
   }
 
+  if (inp.jumpPressed) p.jumpBuf = 0.15;
+  else p.jumpBuf = Math.max(0, p.jumpBuf - dt);
   if (p.swimming) {
     const target = WATER - 1.05;
     p.vy += (target - p.y) * 18 * dt - p.vy * 4 * dt;
-    if (inp.jumpPressed) { p.vy = 9.5; p.swimming = false; ev = "jump"; }
+    if (p.jumpBuf > 0) { p.vy = 9.5; p.swimming = false; p.jumpBuf = 0; p.rising = true; ev = "jump"; }
   } else {
     p.vy -= GRAVITY * dt;
-    if (inp.jumpPressed) {
-      if (p.onGround || p.airT < 0.12) { p.vy = JUMP_V; p.onGround = false; p.airT = 1; ev = "jump"; }
-      else if (!p.gliding) { p.gliding = true; ev = "glide"; }
-      else p.gliding = false;
+    if (p.jumpBuf > 0 && (p.onGround || (p.airT < 0.12 && !p.rising && p.vy <= 0.5))) {
+      // 地面にいるか、足場から落ちた直後なら跳ぶ
+      p.vy = JUMP_V; p.onGround = false; p.airT = 0.13; p.jumpBuf = 0; p.rising = true; ev = "jump";
+    } else if (inp.jumpPressed && !p.onGround && p.airT > 0.15) {
+      // 空中で押し直したときだけ滑空を切りかえる。地面すれすれでは滑空せず、着地後のジャンプとして覚えておく
+      if (p.gliding) { p.gliding = false; p.jumpBuf = 0; }
+      else if (p.y - groundAt(h, grid, p.x, p.z, p.y) > GLIDE_MIN) { p.gliding = true; p.rising = false; p.jumpBuf = 0; ev = "glide"; }
     }
-    if (p.gliding) p.vy = Math.max(p.vy, -2.4) - 0 * dt;
+    // ボタンを早く離すと低いジャンプになる
+    if (p.rising && !inp.jumpHeld && p.vy > 0) { p.vy *= 0.45; p.rising = false; }
+    if (p.vy <= 0) p.rising = false;
+    if (p.gliding) p.vy = Math.max(p.vy, -2.4);
     if (p.gliding && p.vy > 0) p.vy -= GRAVITY * 0.5 * dt;
   }
 
@@ -138,6 +152,7 @@ export function stepPlayer(p: PlayerState, inp: PlayerInput, dt: number, h: Floa
     if (!wasGround && p.airT > 0.25) ev = ev ?? "land";
     p.gliding = false;
     p.airT = 0;
+    p.rising = false;
     const onTerrain = g <= sampleHeights(h, p.x, p.z) + 0.01;
     if (onTerrain && slope > 1.5) { p.vx -= gx * 22 * dt; p.vz -= gz * 22 * dt; }
   } else if (p.onGround && p.y - g < STEP && p.vy <= 0 && !p.swimming) {

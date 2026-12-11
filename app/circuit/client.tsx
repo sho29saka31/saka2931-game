@@ -3,7 +3,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { btn } from "../components/GameShell";
 import { hasWebGL, HoldButton, Stage3D, useIsTouch } from "../components/Stage3D";
 import { useBest } from "../components/useBest";
-import type { Handle, Hud, Input } from "./engine";
+import { FpsBadge, QualityMenu } from "../components/QualityMenu";
+import { TouchStick } from "../components/TouchPad";
+import { loadQuality } from "../components/quality";
+import type { GfxInfo } from "../components/gfx";
+import type { CamMode, Handle, Hud, Input } from "./engine";
+
+type BoolKey = "up" | "down" | "left" | "right" | "drift" | "boost";
+type SteerMode = "slide" | "tilt" | "buttons";
+const STEER_LABEL: Record<SteerMode, string> = { slide: "スライド", tilt: "傾き", buttons: "ボタン" };
+const CAM: Record<CamMode, string> = { chase: "うしろ", far: "遠め", hood: "運転席" };
+type OrientPerm = { requestPermission?: () => Promise<"granted" | "denied"> };
 
 const LAPS = 3;
 const fmt = (t: number | null) => {
@@ -11,7 +21,7 @@ const fmt = (t: number | null) => {
   const m = Math.floor(t / 60), s = t - m * 60;
   return `${m}:${s.toFixed(2).padStart(5, "0")}`;
 };
-const KEYS: Record<string, keyof Input> = {
+const KEYS: Record<string, BoolKey> = {
   ArrowUp: "up", KeyW: "up", ArrowDown: "down", KeyS: "down", ArrowLeft: "left", KeyA: "left",
   ArrowRight: "right", KeyD: "right", Space: "drift", ShiftLeft: "boost", ShiftRight: "boost", KeyX: "boost",
 };
@@ -27,10 +37,49 @@ export default function Client() {
   const [bestLap, submitLap] = useBest("circuit-lap", true);
   const touch = useIsTouch();
   const submitted = useRef(false);
+  const [info, setInfo] = useState<GfxInfo | null>(null);
+  const [showFps, setShowFps] = useState(false);
+  const [cam, setCam] = useState<CamMode>("chase");
+  const [steerMode, setSteerMode] = useState<SteerMode>("slide");
+  const tiltZero = useRef<number | null>(null);
 
   useEffect(() => {
     setMuted(localStorage.getItem("circuit-muted") === "1");
+    setShowFps(localStorage.getItem("game3d-fps") === "1");
+    const m = localStorage.getItem("circuit-steer");
+    if (m === "slide" || m === "tilt" || m === "buttons") setSteerMode(m === "tilt" ? "slide" : m);
   }, []);
+
+  // 傾きハンドル: 横持ちでも縦持ちでも、ハンドルを回すように端末を傾けると曲がる
+  useEffect(() => {
+    if (steerMode !== "tilt") return;
+    tiltZero.current = null;
+    const on = (e: DeviceOrientationEvent) => {
+      const h = handle.current;
+      if (!h || e.beta === null || e.gamma === null) return;
+      const ang = (screen.orientation?.angle ?? (window as unknown as { orientation?: number }).orientation ?? 0) as number;
+      const raw = ang === 90 ? e.beta : ang === 270 || ang === -90 ? -e.beta : e.gamma;
+      if (tiltZero.current === null) tiltZero.current = raw;
+      const v = (raw - tiltZero.current) / 28;
+      h.input.steer = Math.max(-1, Math.min(1, Math.abs(v) < 0.04 ? 0 : v));
+    };
+    window.addEventListener("deviceorientation", on);
+    return () => { window.removeEventListener("deviceorientation", on); if (handle.current) handle.current.input.steer = 0; };
+  }, [steerMode]);
+
+  const chooseSteer = async (m: SteerMode) => {
+    if (m === "tilt") {
+      const D = (window as unknown as { DeviceOrientationEvent?: OrientPerm }).DeviceOrientationEvent;
+      if (!D) { alert("この端末では傾きを読み取れません。"); return; }
+      if (D.requestPermission) {
+        try { if ((await D.requestPermission()) !== "granted") return; } catch { return; }
+      }
+    }
+    setSteerMode(m);
+    localStorage.setItem("circuit-steer", m);
+  };
+
+  const view = useCallback(() => { const v = handle.current?.cycleView(); if (v) setCam(v); }, []);
 
   useEffect(() => {
     if (!hasWebGL()) { setState("nogl"); return; }
@@ -38,8 +87,9 @@ export default function Client() {
     import("./engine").then(({ createRace }) => {
       if (!alive || !mount.current) return;
       handle.current = createRace(mount.current, mini.current, setHud, {
-        lowPower: window.matchMedia("(pointer: coarse)").matches,
+        quality: loadQuality(),
         muted: localStorage.getItem("circuit-muted") === "1",
+        onInfo: setInfo,
       });
       setState("ok");
     }).catch(() => alive && setState("error"));
@@ -55,12 +105,18 @@ export default function Client() {
       if (!h) return;
       if ((e.target as HTMLElement)?.tagName === "INPUT") return;
       if (e.code === "Enter" && hud && (hud.phase === "ready" || hud.phase === "finish")) { e.preventDefault(); start(); return; }
+      if (e.code === "KeyC" && !e.repeat) { view(); return; }
       if (!k) return;
       e.preventDefault();
       h.input[k] = true;
     };
     const up = (e: KeyboardEvent) => { const k = KEYS[e.code]; if (k && handle.current) handle.current.input[k] = false; };
-    const blur = () => { const h = handle.current; if (h) for (const k of Object.keys(h.input) as (keyof Input)[]) h.input[k] = false; };
+    const blur = () => {
+      const h = handle.current;
+      if (!h) return;
+      for (const k of Object.values(KEYS)) h.input[k] = false;
+      h.input.steer = 0; h.input.gas = 0; h.input.brake = 0;
+    };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
     window.addEventListener("blur", blur);
@@ -68,6 +124,7 @@ export default function Client() {
   });
 
   useEffect(() => {
+    if (hud?.phase === "countdown") submitted.current = false;
     if (hud?.phase === "finish" && !submitted.current) {
       submitted.current = true;
       submitBest(Math.round(hud.total * 100) / 100);
@@ -87,7 +144,8 @@ export default function Client() {
     handle.current?.setMuted(m);
   };
 
-  const set = (k: keyof Input) => (d: boolean) => { if (handle.current) handle.current.input[k] = d; };
+  const set = (k: BoolKey) => (d: boolean) => { if (handle.current) handle.current.input[k] = d; };
+  const setAxis = (k: keyof Pick<Input, "steer" | "gas" | "brake">, v: number) => { if (handle.current) handle.current.input[k] = v; };
   const racing = hud?.phase === "race" || hud?.phase === "countdown";
 
   return (
@@ -117,7 +175,9 @@ export default function Client() {
                     <div className="mt-1 h-2 w-32 overflow-hidden rounded-full bg-black/40 sm:w-40">
                       <div className={`h-full rounded-full ${hud.boosting ? "bg-sky-300" : hud.boost > 0.99 ? "bg-amber-300" : "bg-orange-400"}`} style={{ width: `${Math.round(hud.boost * 100)}%` }} />
                     </div>
-                    <div className="mt-0.5 text-[10px] text-white/85">{hud.drifting ? "ドリフト中: ブーストがたまる" : "ブースト"}</div>
+                    <div className={`mt-0.5 text-[10px] ${hud.driftReady || hud.turbo ? "font-bold text-amber-300" : "text-white/85"}`}>
+                      {hud.turbo ? "ミニターボ!" : hud.driftReady ? "離すとミニターボ" : hud.drifting ? "ドリフト中: ブーストがたまる" : "ブースト"}
+                    </div>
                   </div>
                 )}
                 {hud.phase === "countdown" && (
@@ -146,21 +206,45 @@ export default function Client() {
                     <button className={`${btn} mt-2 px-6`} onClick={start}>もう一度走る</button>
                   </div>
                 )}
+                {racing && (
+                  <button
+                    type="button"
+                    onClick={view}
+                    className="absolute right-24 top-2 z-20 rounded-md bg-black/45 px-2.5 py-1 text-xs font-medium text-white backdrop-blur hover:bg-black/60"
+                  >
+                    視点: {CAM[cam]}
+                  </button>
+                )}
                 {touch && racing && (
                   <>
-                    <div className="absolute bottom-3 left-3 flex gap-3">
-                      <HoldButton label="◀" onChange={set("left")} className="h-16 w-16 text-xl" />
-                      <HoldButton label="▶" onChange={set("right")} className="h-16 w-16 text-xl" />
-                    </div>
+                    {steerMode === "slide" && (
+                      <TouchStick
+                        axis="x"
+                        radius={70}
+                        className="absolute bottom-0 left-0 top-24 w-1/2"
+                        hint="ここに指を置いて左右にすべらせる"
+                        onMove={(x) => setAxis("steer", x)}
+                      />
+                    )}
+                    {steerMode === "buttons" && (
+                      <div className="absolute bottom-3 left-3 flex gap-3">
+                        <HoldButton label="◀" onChange={set("left")} className="h-16 w-16 text-xl" />
+                        <HoldButton label="▶" onChange={set("right")} className="h-16 w-16 text-xl" />
+                      </div>
+                    )}
+                    {steerMode === "tilt" && (
+                      <div className="pointer-events-none absolute bottom-4 left-4 text-[11px] text-white/70">端末を傾けて曲がる</div>
+                    )}
                     <div className="absolute bottom-3 right-3 flex items-end gap-2">
-                      <HoldButton label="ブレーキ" onChange={set("down")} className="h-12 w-14 text-[11px]" />
-                      <div className="flex flex-col gap-2">
+                      <HoldButton label="ブレーキ" onChange={set("down")} className="h-14 w-14 text-[11px]" />
+                      <div className="flex flex-col items-end gap-2">
                         <HoldButton label="ブースト" onChange={set("boost")} className="h-12 w-16 text-[11px]" />
-                        <HoldButton label="ドリフト" onChange={set("drift")} className="h-16 w-16 text-xs" />
+                        <HoldButton label="ドリフト" onChange={set("drift")} className="h-20 w-20 text-sm" />
                       </div>
                     </div>
                   </>
                 )}
+                {showFps && info && <FpsBadge fps={info.fps} level={info.level} scale={info.scale} />}
               </>
             )}
           </>
@@ -169,15 +253,31 @@ export default function Client() {
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
         <div className="text-gray-600">ベストタイム <b className="font-mono text-gray-900">{fmt(best)}</b> / ベストラップ <b className="font-mono text-gray-900">{fmt(bestLap)}</b></div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <QualityMenu onChange={(q) => handle.current?.setQuality(q)} />
+          {touch && (
+            <label className="flex items-center gap-1.5 text-sm text-gray-700">
+              ハンドル
+              <select className="rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm" value={steerMode} onChange={(e) => chooseSteer(e.target.value as SteerMode)}>
+                {(Object.keys(STEER_LABEL) as SteerMode[]).map((k) => <option key={k} value={k}>{STEER_LABEL[k]}</option>)}
+              </select>
+            </label>
+          )}
+          <label className="flex items-center gap-1 text-sm text-gray-700">
+            <input type="checkbox" checked={showFps} onChange={(e) => { setShowFps(e.target.checked); localStorage.setItem("game3d-fps", e.target.checked ? "1" : "0"); }} />
+            FPS
+          </label>
+          <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={view} disabled={state !== "ok"}>視点: {CAM[cam]}</button>
           <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={toggleMute}>{muted ? "音を出す" : "音を消す"}</button>
           <button className={btn} onClick={start} disabled={state !== "ok"}>{racing ? "最初から" : "スタート"}</button>
         </div>
       </div>
       <dl className="mt-6 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm text-gray-600">
-        <dt className="font-medium text-gray-900">キーボード</dt><dd>↑/W アクセル、↓/S ブレーキ・バック、←→/AD ハンドル、スペース ドリフト、Shift/X ブースト</dd>
-        <dt className="font-medium text-gray-900">スマホ</dt><dd>アクセルは自動。◀▶で曲がり、曲がりながら「ドリフト」を押し続けるとブーストがたまる</dd>
-        <dt className="font-medium text-gray-900">コツ</dt><dd>芝生に出ると遅くなります。カーブの手前でドリフトを始め、出口でブースト</dd>
+        <dt className="font-medium text-gray-900">キーボード</dt><dd>↑/W アクセル、↓/S ブレーキ・バック、←→/AD ハンドル(押す長さで切れ具合が変わる)、スペース ドリフト、Shift/X ブースト、C 視点、Enter スタート</dd>
+        <dt className="font-medium text-gray-900">ゲームパッド</dt><dd>左スティック ハンドル、R2/RT アクセル、L2/LT ブレーキ、A/R1 ドリフト、B/X/L1 ブースト、Y 視点、スタートボタン スタート</dd>
+        <dt className="font-medium text-gray-900">スマホ</dt><dd>アクセルは自動。画面の左半分に指を置いて左右にすべらせると、すべらせた分だけ曲がる。下の「ハンドル」で傾き操作やボタン操作にも変えられる</dd>
+        <dt className="font-medium text-gray-900">コツ</dt><dd>曲がりながらドリフトを押し続けるとブーストがたまり、長めに続けて離すとミニターボ。壁はこすっても走り抜けられます</dd>
+        <dt className="font-medium text-gray-900">画質</dt><dd>「自動」は動きが重いと解像度と画質を下げます。木の量などは次に開いたときから変わります</dd>
       </dl>
     </div>
   );
