@@ -6,9 +6,12 @@ import { combineItems, goalIndex, initial, itemDesc, move, run, select, type Lev
 import type { Art } from "./parts";
 
 export const LEVELS = [
-  { id: "easy", slug: "escape-easy", rank: "初級" },
-  { id: "normal", slug: "escape-normal", rank: "中級" },
-  { id: "hard", slug: "escape-hard", rank: "上級" },
+  { id: "easy", slug: "escape-easy", rank: "初級", room: "リビング" },
+  { id: "normal", slug: "escape-normal", rank: "中級", room: "キッチン" },
+  { id: "hard", slug: "escape-hard", rank: "上級", room: "一軒家" },
+  { id: "kids", slug: "escape-kids", rank: "初級", room: "子ども部屋" },
+  { id: "washitsu", slug: "escape-washitsu", rank: "中級", room: "和室" },
+  { id: "attic", slug: "escape-attic", rank: "上級", room: "屋根裏" },
 ];
 
 type Save = { s: State; t: number; hints: Record<number, number>; msg: string };
@@ -151,11 +154,12 @@ export function EscapeGame({ L, art }: { L: Level; art: Art }) {
       <style>{CSS}</style>
 
       {/* 難易度の切りかえ */}
-      <nav className="mb-3 flex gap-1 rounded-lg bg-gray-100 p-1 text-sm" aria-label="難易度">
+      <nav className="mb-3 grid grid-cols-3 gap-1 rounded-lg bg-gray-100 p-1 text-sm" aria-label="ステージ">
         {LEVELS.map((l) => (
           <Link key={l.id} href={`/${l.slug}`} aria-current={l.id === L.id ? "page" : undefined}
-            className={`flex-1 rounded-md px-2 py-1.5 text-center ${l.id === L.id ? "bg-white font-bold text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-900"}`}>
-            {l.rank}{cleared[l.id] && <span className="ml-1 text-amber-500" aria-label="クリア済み">★</span>}
+            className={`rounded-md px-1 py-1.5 text-center leading-tight ${l.id === L.id ? "bg-white font-bold text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-900"}`}>
+            <span className="block text-[10px] opacity-70">{l.rank}</span>
+            {l.room}{cleared[l.id] && <span className="ml-1 text-amber-500" aria-label="クリア済み">★</span>}
           </Link>
         ))}
       </nav>
@@ -227,7 +231,7 @@ export function EscapeGame({ L, art }: { L: Level; art: Art }) {
             {best && <div className="mt-1 text-xs text-gray-400">ベスト記録 {clock(best.t)}・ヒント{best.h}回</div>}
             <div className="mt-4 flex gap-2">
               <button className={btn} onClick={reset}>もう一度</button>
-              {nextLevel && <Link href={`/${nextLevel.slug}`} className={btn}>{nextLevel.rank}へ</Link>}
+              {nextLevel && <Link href={`/${nextLevel.slug}`} className={btn}>{nextLevel.room}({nextLevel.rank})へ</Link>}
             </div>
           </Overlay>
         )}
