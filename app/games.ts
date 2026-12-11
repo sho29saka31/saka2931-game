@@ -1,6 +1,7 @@
 export type Game = { slug: string; name: string; description: string; category: string };
 
 export const categories = [
+  { id: "3d", name: "3D" },
   { id: "puzzle", name: "パズル" },
   { id: "brain", name: "頭を使う" },
   { id: "escape", name: "脱出ゲーム" },
@@ -9,6 +10,8 @@ export const categories = [
 ];
 
 export const games: Game[] = [
+  { slug: "circuit", category: "3d", name: "サンセット・サーキット", description: "夕暮れの海沿いコースで、CPU 3台と3周のレース。ドリフトでブーストをためて抜き去る" },
+  { slug: "island", category: "3d", name: "ひかりの島", description: "島を歩いて、跳んで、滑空して、泳いで。どこへでも行ける島で光のかけら30個を探す" },
   { slug: "g2048", category: "puzzle", name: "2048", description: "同じ数字をぶつけて合わせ、2048を作る" },
   { slug: "slide", category: "puzzle", name: "スライドパズル", description: "1から15のタイルを動かして順番に並べる" },
   { slug: "lights", category: "puzzle", name: "ライトアウト", description: "5×5の明かりを全部消す。押すと上下左右も反転する" },

@@ -2,6 +2,8 @@
 
 ブラウザですぐ遊べる無料のミニゲーム集(2048、スライドパズル、ライトアウト、マインスイーパ、光のみち、ひと筆ぬり、神経衰弱、数独、リバーシ、クロスワード、暗算チャレンジ、数当て、三目並べ、反応速度テスト、もぐらたたき、色当てチャレンジ、タイピング、軌道ジャンプ、スネーク、じゃんけん、家からの脱出ゲーム 初級・中級・上級)。ゲームの一覧は `app/games.ts`。
 
+3D のゲーム(`/circuit` サンセット・サーキット、`/island` ひかりの島)は [three.js](https://threejs.org/) で描いています。three.js はゲームのページを開いたときだけ読み込みます(`app/circuit`・`app/island` の `engine.ts`)。コースや島の形、車や主人公の動きは three.js を使わない `track.ts`・`physics.ts`・`world.ts`・`player.ts` にまとめています。
+
 `/scratch` には Scratch で作った作品を埋め込んで載せています(一覧は `app/scratch/works.ts`。「ここで遊ぶ」を押したときだけ scratch.mit.edu を読み込みます)。
 
 - 公開URL: https://game.saka2931.jp
