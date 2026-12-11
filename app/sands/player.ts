@@ -8,7 +8,7 @@ export type PlayerState = {
   /** 足もとの傾き(登れないほど急だと滑る) */
   slope: number;
 };
-export type PlayerInput = { mx: number; mz: number; run: boolean; jumpPressed: boolean; jumpHeld: boolean; camYaw: number; busy: boolean };
+export type PlayerInput = { mx: number; mz: number; run: boolean; jumpPressed: boolean; jumpHeld: boolean; camYaw: number; busy: boolean; /** しゃがむ(ゆっくり歩き、段差から落ちない) */ sneak?: boolean };
 /** 置いたブロックとの当たり。壁なら true、頭の上の天井の高さ */
 export type Solids = {
   wall: (x: number, z: number, y: number) => boolean;
@@ -17,7 +17,7 @@ export type Solids = {
   terrain?: Ground;
 };
 
-const WALK = 5.2, RUN = 8.6, SWIM = 3.2;
+const WALK = 5.2, RUN = 8.6, SWIM = 3.2, SNEAK = 1.9;
 const GRAVITY = 28, JUMP_V = 9.6;
 /** これより急な坂は登れない(53度くらい。粘土の壁は登れず、砂の坂は登れる) */
 const MAX_CLIMB = 1.3;
@@ -49,7 +49,7 @@ export function stepPlayer(p: PlayerState, inp: PlayerInput, dt: number, ground:
   if (deep && p.y < WATER - 0.8) { if (!p.swimming) ev = "splash"; p.swimming = true; }
   else if (!deep || p.y > WATER - 0.4) p.swimming = false;
 
-  let speed = p.swimming ? SWIM : inp.run ? RUN : WALK;
+  let speed = p.swimming ? SWIM : inp.sneak ? SNEAK : inp.run ? RUN : WALK;
   if (inp.busy && !inp.run) speed *= 0.75; // 掘りながらはゆっくり
   // ブロックの上は平ら。地面の上では地面の傾きをみる
   const onBlock = !!solids?.terrain && g0 > solids.terrain(p.x, p.z) + 0.02;
@@ -95,6 +95,8 @@ export function stepPlayer(p: PlayerState, inp: PlayerInput, dt: number, ground:
     const g1 = ground(nx, nz);
     const d = Math.hypot(nx - p.x, nz - p.z);
     if (d < 1e-6) return true;
+    // しゃがんでいるときは、高い段差の手前で止まる
+    if (inp.sneak && p.onGround && !p.swimming && g1 < Math.max(g0, p.y) - 0.6) return false;
     const rise = g1 - Math.max(g0, p.y);
     if (rise <= 0) return true;
     if (!p.onGround && rise < 0.25) return true;

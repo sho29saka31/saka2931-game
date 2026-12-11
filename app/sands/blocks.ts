@@ -44,13 +44,16 @@ export const BLOCKS: BlockDef[] = [
 ];
 export const blockOf = (item: ItemId) => BLOCKS.findIndex((b) => b.item === item);
 
-/** 手に持てるもの。0 はシャベル、ほかはブロック */
-export const HOTBAR: (ItemId | "shovel")[] = [
-  "shovel", "sandstone", "brick", "stoneblock", "plank", "glass", "torch", "dirtblock", "goldblock", "lamp",
-  "seeds", "furnace", "bed", "ruin",
-];
-/** ホットバーのうち、ブロックではないもの(種は畑に植える) */
-export const isBlockItem = (it: ItemId | "shovel") => it !== "shovel" && it !== "seeds";
+/** 手に持つもの(シャベルか、持ち物の品) */
+export type Held = ItemId | "shovel";
+/** 下の列のマスの数 */
+export const BAR_SIZE = 9;
+/** 自由に建てるモードではじめに並べるもの */
+export const FREE_BAR: Held[] = ["shovel", "sandstone", "brick", "stoneblock", "plank", "glass", "torch", "lamp", "goldblock"];
+/** 置けるブロックか */
+export const isBlockItem = (it: Held | null): it is ItemId => !!it && it !== "shovel" && blockOf(it) >= 0;
+/** 下の列に並べられるもの(ブロック・種・食べもの) */
+export const holdable = (it: ItemId) => isBlockItem(it) || it === "seeds" || !!FOOD[it];
 
 export type Upgrade = "ironShovel" | "bigBag" | "stoneSword" | "ironSword";
 export const UPGRADES: Upgrade[] = ["ironShovel", "bigBag", "stoneSword", "ironSword"];

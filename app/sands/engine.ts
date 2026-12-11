@@ -7,18 +7,19 @@ import {
   baseHeight, canyonW, cellX, fbm, greenAt, mesaAt, mountW, oreAt, smoothstep,
 } from "./terrain";
 import {
-  BLOCKS, Blocks, FOOD, HOTBAR, ITEM_NAME, RECIPES, SOIL, UPGRADES, blockOf, blockY, craft as craftItem, isBlockItem, isUpgrade, soilOf, takeSoil,
+  BAR_SIZE, BLOCKS, Blocks, FOOD, FREE_BAR, ITEM_NAME, RECIPES, holdable, type Held, SOIL, UPGRADES, blockOf, blockY, craft as craftItem, isBlockItem, isUpgrade, soilOf, takeSoil,
   type Block, type ItemId, type Stock, type Upgrade,
 } from "./blocks";
 import { WORLD_VERSION, chestLoot, worldBlocks } from "./world";
 import { BODY, DROPS, Farm, KIND_NAME, Life, VILLAGERS, farmable, stockText, type Creature, type Crop, type LifeEvent } from "./life";
 import { placeTreasures, type Treasure } from "./treasures";
+import { STEPS, advance, decodeGuide, newGuide, type GuideState } from "./guide";
 import { newPlayer, stepPlayer, type PlayerState, type Solids } from "./player";
 import { Gfx, type GfxInfo } from "../components/gfx";
 import type { Quality, QualityPref } from "../components/quality";
 import { edges, readPad } from "../components/pad";
 
-export type Mode = "dig" | "pile" | "place" | "break" | "chop" | "hit" | "plant" | "reap" | null;
+export type Mode = "dig" | "pile" | "place" | "break" | "chop" | "hit" | "plant" | "reap" | "eat" | null;
 /** 冒険(体力・おなか・夜の敵あり)か、自由に建てる(材料が減らない)か */
 export type Play = "survival" | "free";
 export type Trade = { vi: number; name: string; offers: { give: string; get: string; ok: boolean }[] };
@@ -32,13 +33,20 @@ export type Hud = {
   slot: number; stock: Stock; fp: boolean; progress: number; ironShovel: boolean; bigBag: boolean; blocks: number;
   play: Play; hp: number; food: number; dead: boolean; nearFurnace: boolean; trade: Trade | null;
   ups: Upgrade[]; cave: boolean; night: boolean;
+  /** 下の列(9マス) */
+  bar: (Held | null)[];
+  /** さっき手に入れたもの */
+  picks: { item: ItemId; n: number }[];
+  /** 「やること」の案内(dir は画面の正面から左回りの角度) */
+  guide: { i: number; prog: string | null; dir: number | null; dist: number | null } | null;
 };
 /** dig は左クリック(掘る・こわす・木を切る)、pile は右クリック(盛る・置く) */
-export type Input = { mx: number; mz: number; run: boolean; jump: boolean; dig: boolean; pile: boolean };
+export type Input = { mx: number; mz: number; run: boolean; jump: boolean; dig: boolean; pile: boolean; sneak: boolean };
 export type Save = {
   found: number[]; time: number; terrain?: string; pos?: [number, number];
   stock?: Stock; blocks?: string; chopped?: number[]; up?: { shovel?: boolean; bag?: boolean };
   play?: Play; hp?: number; food?: number; bed?: [number, number]; crops?: string; world?: number; ups?: Upgrade[]; day?: number;
+  bar?: (string | null)[]; guide?: GuideState;
 };
 export type Handle = {
   input: Input;
@@ -51,6 +59,10 @@ export type Handle = {
   closeTrade: () => void;
   /** 倒れたあとで起きる */
   respawn: () => void;
+  /** 選んでいるマスに持ち物の品を入れる */
+  assign: (it: Held) => void;
+  /** 「やること」をひとつ飛ばす */
+  skipGuide: () => void;
   look: (dx: number, dy: number) => void;
   setSize: (i: number) => void;
   cycleSize: () => void;
@@ -72,7 +84,7 @@ export type Handle = {
 
 export const SIZES = [0.7, 1.2, 1.9];
 export const SIZE_NAME = ["小", "中", "大"];
-const DAY = 360;
+const DAY = 720; // 1日12分(昼6分、夜6分)
 const REACH = 6;
 const PR = 0.32; // 主人公の太さ(ブロックとの当たり)
 const CH = 32; // 地形の描画のかたまり(セル)
@@ -1212,7 +1224,7 @@ export function createSands(
   const farm = new Farm(scene);
   let nightNow = 0;
 
-  const input: Input = { mx: 0, mz: 0, run: false, jump: false, dig: false, pile: false };
+  const input: Input = { mx: 0, mz: 0, run: false, jump: false, dig: false, pile: false, sneak: false };
   let camYaw = Math.PI * 0.15, camPitch = 0.38, camDist = 7.5, camDistNow = 7.5, lastLook = -10;
   const edge = edges();
   let started = false, done = false, playTime = 0, clock = 0, dayT = 0.32;
@@ -1220,6 +1232,11 @@ export function createSands(
   let prevJump = false, size = 1, mode: Hud["mode"] = null, signal = 0, beepT = 0, crunchT = 0, terrainChanged = false;
   let mouseDig = false, mousePile = false, menuOpen = false;
   let stock: Stock = {}, slot = 0, fp = false, progress = 0, placeCool = 0;
+  let bar: (Held | null)[] = ["shovel", ...Array<null>(BAR_SIZE - 1).fill(null)];
+  const heldItem = (): Held | null => bar[slot] ?? null;
+  let guide: GuideState = newGuide(), guideDir: number | null = null, guideDist: number | null = null, guideT = 0;
+  const picks = new Map<ItemId, { n: number; t: number }>();
+  let eatT = 0, nightWarn = -1, sneakNow = 0, lockClick = false;
   let ups = new Set<Upgrade>();
   // 冒険のための体力(20 でハート10個)とおなか(20 で満腹)
   let play: Play = "survival", hp = 20, food = 20, dead = false, regenT = 0, starveT = 0, minVy = 0, hurtFlash = 0;
@@ -1257,10 +1274,11 @@ export function createSands(
     if (e.pointerType === "mouse") {
       if (!started || menuOpen) return;
       if (!locked()) {
+        const canLock = typeof cv.requestPointerLock === "function";
         try { const p = cv.requestPointerLock() as unknown as Promise<void> | undefined; p?.catch?.(() => {}); } catch { /* 使えない環境ではドラッグで視点を動かす */ }
-        // 視点を固定できない環境でも掘れるように、押している間は掘る/盛る
-        if (e.button === 0) mouseDig = true;
-        if (e.button === 2) mousePile = true;
+        // 視点を固定するための最初のクリックでは掘らない。固定できない環境では、押している間は掘る/置く
+        if (canLock) lockClick = true;
+        else { if (e.button === 0) mouseDig = true; if (e.button === 2) mousePile = true; }
       }
       if (e.button !== 0 && e.button !== 2) return;
     }
@@ -1268,11 +1286,12 @@ export function createSands(
     try { cv.setPointerCapture(e.pointerId); } catch { /* 何もしない */ }
   };
   const onDocDown = (e: MouseEvent) => {
-    if (!locked() || menuOpen) return;
+    if (!locked() || menuOpen || lockClick) return;
     if (e.button === 0) mouseDig = true;
     if (e.button === 2) mousePile = true;
   };
   const onDocUp = (e: MouseEvent) => {
+    lockClick = false;
     if (e.button === 0) mouseDig = false;
     if (e.button === 2) mousePile = false;
   };
@@ -1308,6 +1327,7 @@ export function createSands(
   document.addEventListener("pointerlockchange", onLockChange);
   let lookK = 1, lookInv = 1;
   function look(dx: number, dy: number) {
+    if (started) guide.looked += (Math.abs(dx) + Math.abs(dy)) * 0.01 * lookK;
     camYaw += dx * 0.01 * lookK;
     camPitch = clamp(camPitch + dy * 0.01 * lookK * lookInv, fp ? -1.35 : -0.3, fp ? 1.45 : 1.35);
     lastLook = clock;
@@ -1336,6 +1356,8 @@ export function createSands(
       up: { shovel: ups.has("ironShovel"), bag: ups.has("bigBag") },
       ups: [...ups], play, hp: Math.round(hp * 10) / 10, food: Math.round(food * 10) / 10, world: WORLD_VERSION,
       day: Math.round(dayT * 1000) / 1000,
+      bar: [...bar],
+      guide: { ...guide, walked: Math.round(guide.walked), looked: Math.round(guide.looked * 10) / 10 },
     };
     if (blocks.count) s.blocks = blocks.encode();
     if (bed) s.bed = bed;
@@ -1370,14 +1392,26 @@ export function createSands(
     }
     return { what, depth: Math.max(0, Math.round((tr.h0[k] - tr.h[k]) * 10) / 10) };
   };
+  let guideTX = NaN, guideTZ = NaN;
+  const wrapA = (a: number) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
   const emit = () => {
     const pd = partOfDay();
+    tidyBar();
+    if (Number.isFinite(guideTX)) {
+      const dx = guideTX - player.x, dz = guideTZ - player.z;
+      guideDist = Math.hypot(dx, dz);
+      guideDir = guideDist < 4 ? null : wrapA(Math.atan2(-dx, -dz) - camYaw);
+    } else { guideDir = null; guideDist = null; }
     onHud({
       started, found: found(), total: tobjs.length, time: playTime, clock: pd.clock, part: pd.part,
       bag: soilOf(stock), cap: cap(), level: level(), size, signal, aim: aimInfo(), toast, done, swimming: player.swimming, mode,
       foundIds: tobjs.filter((o) => o.got).map((o) => o.t.id),
       slot, stock: { ...stock }, fp, progress, ironShovel: ups.has("ironShovel"), bigBag: ups.has("bigBag"), blocks: blocks.count,
       play, hp, food, dead, nearFurnace, trade, ups: [...ups], cave: cave > 0.5, night: nightNow > 0.4,
+      bar: [...bar],
+      picks: [...picks].map(([item, p]) => ({ item, n: p.n })),
+      guide: free() || !started || guide.step >= STEPS.length ? null
+        : { i: guide.step, prog: STEPS[guide.step].prog?.(guideCtx()) ?? null, dir: guideDir, dist: guideDist },
     });
   };
 
@@ -1419,6 +1453,14 @@ export function createSands(
       if (d > lim) { x *= lim / d; z *= lim / d; }
       g.strokeStyle = "#d9a8ff"; g.lineWidth = 2;
       g.beginPath(); g.arc(x + W / 2, z + W / 2, 5 + Math.sin(clock * 4) * 1.2, 0, Math.PI * 2); g.stroke();
+    }
+    // 「やること」の目的地
+    if (Number.isFinite(guideTX)) {
+      let x = (guideTX - player.x) * k, z = (guideTZ - player.z) * k;
+      const d = Math.hypot(x, z), lim = W / 2 - 8;
+      if (d > lim) { x *= lim / d; z *= lim / d; }
+      g.strokeStyle = "#ffd23f"; g.lineWidth = 2.5;
+      g.beginPath(); g.arc(x + W / 2, z + W / 2, 5.5 + Math.sin(clock * 5) * 1.3, 0, Math.PI * 2); g.stroke();
     }
     // 生き物
     for (const c of life.list) {
@@ -1494,7 +1536,7 @@ export function createSands(
     if (sv?.up?.bag) ups.add("bigBag");
     stock = {};
     if (sv?.stock) for (const [k, v] of Object.entries(sv.stock)) if (k in ITEM_NAME && typeof v === "number" && v > 0 && Number.isFinite(v)) stock[k as ItemId] = v;
-    if (!sv) stock = { torch: 4, plank: 8, dates: 3 };
+    if (!sv) stock = { dates: 4 };
     const oldBag = (sv as { bag?: number } | null)?.bag;
     if (typeof oldBag === "number" && oldBag > 0) stock.sand = (stock.sand ?? 0) + oldBag;
     refill();
@@ -1503,6 +1545,22 @@ export function createSands(
     bed = sv?.bed ?? null;
     trade = null;
     if (typeof sv?.day === "number" && Number.isFinite(sv.day)) dayT = ((sv.day % 1) + 1) % 1;
+    else dayT = 0.27; // 朝からはじめる
+    // 下の列
+    const okHeld = (v: unknown): v is Held => v === "shovel" || (typeof v === "string" && v in ITEM_NAME && holdable(v as ItemId));
+    if (Array.isArray(sv?.bar)) bar = Array.from({ length: BAR_SIZE }, (_, i) => (okHeld(sv.bar![i]) ? (sv.bar![i] as Held) : null));
+    else if (free()) bar = [...FREE_BAR];
+    else {
+      bar = ["shovel", ...Array<null>(BAR_SIZE - 1).fill(null)];
+      for (const k of Object.keys(stock) as ItemId[]) if (holdable(k)) putInBar(k);
+    }
+    tidyBar();
+    slot = 0;
+    // 案内(古い保存では、いま持っているものを手に入れたことにする)
+    guide = sv?.guide ? decodeGuide(sv.guide) : newGuide();
+    if (sv && !sv.guide) { guide.got = { ...stock }; guide.walked = 10; guide.looked = 2; }
+    picks.clear();
+    eatT = 0; nightWarn = -1;
     farm.decode(sv?.crops ?? "");
     farm.sync(heightAt);
     for (const c of [...life.list]) if (c.kind !== "villager") life.remove(c);
@@ -1521,8 +1579,7 @@ export function createSands(
     syncBlocks();
     lastRegion = "";
     checkRegion(true);
-    if (!sv) say(free() ? "自由に建てるモード。材料は減らず、敵も出ません" : "探知機の音が速くなるところを掘ってみよう。夜はかげの生き物に気をつけて", 5);
-    else if (sv.found.length === 0) say("探知機の音が速くなるところを掘ってみよう。木や岩からは材料がとれる", 5);
+    if (!sv) say(free() ? "自由に建てるモード。材料は減らず、敵も出ません" : "まずは上の「やること」のとおりに進めてみよう", 5);
     emit();
   };
   /** 自由に建てるモードでは、土のほかの材料をいつもいっぱいにしておく */
@@ -1538,7 +1595,7 @@ export function createSands(
     camTY = snap ? player.y : camTY + (player.y - camTY) * (1 - Math.exp(-dt * 12));
     const cp = Math.cos(camPitch), spch = Math.sin(camPitch);
     if (fp) {
-      const ey = player.y + (player.swimming ? 1.1 : 1.62);
+      const ey = player.y + (player.swimming ? 1.1 : 1.62 - sneakNow * 0.32);
       camera.position.set(player.x, ey, player.z);
       camera.lookAt(player.x - Math.sin(camYaw) * cp, ey - spch, player.z - Math.cos(camYaw) * cp);
       return;
@@ -1651,7 +1708,7 @@ export function createSands(
   const drawRing = () => {
     ring.visible = false; dot.visible = false; ghost.visible = false;
     if (!aim || !started || menuOpen) return;
-    const item = HOTBAR[slot];
+    const item = heldItem();
     if (isBlockItem(item) && mode !== "break" && mode !== "chop" && aim.kind !== "tree" && aim.kind !== "mob") {
       const p = placeTarget();
       if (!p) return;
@@ -1695,7 +1752,15 @@ export function createSands(
         (Math.random() - 0.5) * 5, 2 + Math.random() * 4, (Math.random() - 0.5) * 5, c, size0 + Math.random() * 0.05, 1.1);
     }
   };
-  const add = (k: ItemId, v: number) => { stock[k] = (stock[k] ?? 0) + v; };
+  const add = (k: ItemId, v: number) => {
+    stock[k] = (stock[k] ?? 0) + v;
+    if (v <= 0) return;
+    guide.got[k] = (guide.got[k] ?? 0) + v;
+    const p = picks.get(k);
+    picks.delete(k); // 新しいものを下に
+    picks.set(k, { n: (p?.n ?? 0) + v, t: 2.6 });
+    if (holdable(k)) putInBar(k);
+  };
 
   let reapLock = false;
   const bedBlock = () => (bed ? blocks.column(Math.floor(bed[0]), Math.floor(bed[1]))?.find((b) => BLOCKS[b.t].item === "bed") ?? null : null);
@@ -1896,8 +1961,20 @@ export function createSands(
       if (crunchT <= 0) { if (mm === MAT.ROCK) sound.knock(0.9); else sound.crunch(mm >= 2 ? 1 : 0); crunchT = 0.24; }
       return;
     }
-    if (!pile) return;
-    const item = HOTBAR[slot];
+    if (!pile) { eatT = 0; return; }
+    const item = heldItem();
+    if (item && item !== "shovel" && FOOD[item]) {
+      // 食べものを持って押し続けると食べる
+      mode = "eat";
+      if (free()) { say("自由に建てるモードでは、おなかはへりません", 2, "eatfree"); return; }
+      if (food >= 19.5) { say("おなかはいっぱい", 1.6, "full"); return; }
+      eatT += dt;
+      progress = Math.min(1, eatT / 0.9);
+      if (crunchT <= 0) { sound.crunch(0.2, 0.12); crunchT = 0.22; }
+      if (eatT >= 0.9) { eatT = 0; progress = 0; eatItem(item); }
+      return;
+    }
+    if (!item) return;
     if (item === "seeds") {
       mode = "plant";
       if (placeCool > 0 || aim.kind !== "ground") return;
@@ -1908,6 +1985,7 @@ export function createSands(
       for (let i = 0; i < 8 && !wet; i++) { const a = (i / 8) * Math.PI * 2; if (heightAt(aim.x + Math.cos(a) * 4, aim.z + Math.sin(a) * 4) < WATER) wet = true; }
       if (!farm.plant(aim.x, aim.z, wet)) return;
       if (!free()) stock.seeds = (stock.seeds ?? 0) - 1;
+      guide.planted++;
       farm.sync(heightAt);
       placeCool = 0.25;
       sound.place();
@@ -1916,6 +1994,7 @@ export function createSands(
       return;
     }
     if (item !== "shovel") {
+      if (!isBlockItem(item)) return;
       mode = "place";
       if (placeCool > 0) return;
       if ((stock[item] ?? 0) < 1) { say(`${ITEM_NAME[item]}がありません。持ち物(E)で作れます`, 2.4, "none" + item); return; }
@@ -1925,6 +2004,7 @@ export function createSands(
       const b = blocks.add(t, p.ix, p.iz, p.yq);
       if (!b) return;
       if (!free()) stock[item] = (stock[item] ?? 0) - 1;
+      guide.placed[item] = (guide.placed[item] ?? 0) + 1;
       holdB(b);
       placeCool = 0.22;
       sound.place();
@@ -1966,9 +2046,57 @@ export function createSands(
     ceil: (x, z, y) => (blocks.count ? blocks.ceilAt(x, z, PR, y) : Infinity),
     terrain: heightAt,
   };
-  const setSlot = (i: number) => { slot = (i + HOTBAR.length) % HOTBAR.length; progress = 0; progKey = null; emit(); };
+  const setSlot = (i: number) => { slot = ((i % BAR_SIZE) + BAR_SIZE) % BAR_SIZE; progress = 0; progKey = null; eatT = 0; emit(); };
+  /** 手に入れた品を、下の列のあいているマスに入れる */
+  function putInBar(k: ItemId) {
+    if (bar.includes(k)) return;
+    const i = bar.indexOf(null);
+    if (i >= 0) bar[i] = k;
+  }
+  /** なくなった品のマスをあける */
+  function tidyBar() {
+    if (free()) return;
+    for (let i = 0; i < BAR_SIZE; i++) { const it = bar[i]; if (it && it !== "shovel" && (stock[it] ?? 0) < 1) bar[i] = null; }
+  }
+  let rockSpots: [number, number][] | null = null;
+  /** 案内を進め、目的地(木・岩山・集落)を決める */
+  function updateGuide() {
+    if (free()) { guideTX = NaN; return; }
+    if (advance(guide, guideCtx())) {
+      sound.chime();
+      const nx = STEPS[guide.step];
+      say(nx ? `できた!次は「${nx.title}」` : "案内はここまで。あとは自由に遊ぼう", 3.4, "guide" + guide.step);
+      save();
+    }
+    const tg = STEPS[guide.step]?.target ?? null;
+    guideTX = NaN; guideTZ = NaN;
+    if (tg === "village") { guideTX = VILLAGE.x; guideTZ = VILLAGE.z; }
+    else if (tg === "tree") {
+      let bd = Infinity;
+      for (const t of trees) {
+        if (t.chopped) continue;
+        const d = Math.hypot(t.d.x - player.x, t.d.z - player.z);
+        if (d < bd) { bd = d; guideTX = t.d.x; guideTZ = t.d.z; }
+      }
+    } else if (tg === "rock") {
+      if (!rockSpots) {
+        rockSpots = [];
+        for (let z = -HALF + 6; z < HALF - 6; z += 3) for (let x = -HALF + 6; x < HALF - 6; x += 3) {
+          if (tr.mat(tr.idx(x, z)) === MAT.ROCK && heightAt(x, z) > WATER + 0.3) rockSpots.push([x, z]);
+        }
+      }
+      let bd = Infinity;
+      for (const [x, z] of rockSpots) {
+        const d = Math.hypot(x - player.x, z - player.z);
+        if (d < bd) { bd = d; guideTX = x; guideTZ = z; }
+      }
+    }
+  }
+  function guideCtx() {
+    return { ...guide, stock, ups: [...ups], found: found(), total: tobjs.length, inVillage: Math.hypot(player.x - VILLAGE.x, player.z - VILLAGE.z) < VILLAGE.r };
+  }
 
-  let animPhase = 0, digPhase = 0, heldSlot = -1;
+  let animPhase = 0, digPhase = 0, heldSlot: Held | null | undefined = undefined;
   const animate = (dt: number) => {
     const p = player;
     rig.root.position.set(p.x, p.y, p.z);
@@ -1985,6 +2113,9 @@ export function createSands(
       digPhase += dt * (mode === "dig" ? 9 : 12);
       const s = Math.sin(digPhase);
       ar = -0.9 + s * 0.7; al = -0.7 + s * 0.6; bodyX = 0.35 + s * 0.15;
+    } else if (mode === "eat") {
+      digPhase += dt * 10;
+      ar = -1.9 + Math.sin(digPhase) * 0.25; bodyX = 0.05;
     } else if (mode === "pile" || mode === "place" || mode === "plant") {
       digPhase += dt * 7;
       const s = Math.sin(digPhase);
@@ -2000,13 +2131,16 @@ export function createSands(
     rig.body.rotation.x += (bodyX - rig.body.rotation.x) * k;
     rig.body.position.y = bodyY + (p.swimming ? 0.6 : 0);
     const fill = clamp(soilOf(stock) / cap(), 0, 1);
-    rig.shovel.visible = slot === 0;
-    rig.held.visible = slot !== 0;
-    if (slot !== heldSlot) {
-      heldSlot = slot;
-      const it = HOTBAR[slot];
-      if (isBlockItem(it)) (rig.held.material as THREE.MeshStandardMaterial).color.set(BLOCKS[blockOf(it)].color);
-      else if (it === "seeds") (rig.held.material as THREE.MeshStandardMaterial).color.set(0xd9c27a);
+    const it = heldItem();
+    rig.shovel.visible = it === "shovel";
+    rig.held.visible = !!it && it !== "shovel";
+    if (it !== heldSlot) {
+      heldSlot = it;
+      const mt = rig.held.material as THREE.MeshStandardMaterial;
+      if (isBlockItem(it)) mt.color.set(BLOCKS[blockOf(it)].color);
+      else if ((it as string) === "seeds") mt.color.set(0xd9c27a);
+      else if ((it as string) === "cookedMeat" || (it as string) === "rawMeat") mt.color.set((it as string) === "rawMeat" ? 0xc0645a : 0x8a4a2a);
+      else if (it) mt.color.set(0xd8a24a);
     }
     rig.bag.scale.set(0.8 + fill * 0.5, 0.75 + fill * 0.65, 0.7 + fill * 0.8);
     rig.bag.position.z = -0.3 - fill * 0.12;
@@ -2036,6 +2170,15 @@ export function createSands(
       burst(e.x, e.y, e.z, 0x7a6a62, 60, 0.08);
       if (Math.hypot(e.x - player.x, e.z - player.z) < 30) sound.crumble();
     }
+  };
+  const eatItem = (k: ItemId) => {
+    if ((stock[k] ?? 0) < 1) return;
+    stock[k] = (stock[k] ?? 0) - 1;
+    food = Math.min(20, food + (FOOD[k] ?? 0));
+    sound.eat();
+    say(`${ITEM_NAME[k]}を食べた`, 1.8, "ate" + k);
+    tidyBar();
+    emit();
   };
   const doEat = () => {
     if (!started || dead) return;
@@ -2122,7 +2265,12 @@ export function createSands(
       prevJump = jump;
       const busy = dig || pile;
       if (!player.onGround && !player.swimming) minVy = Math.min(minVy, player.vy); else if (player.onGround) minVy = 0;
-      const ev = stepPlayer(player, { mx, mz, run, jumpPressed, jumpHeld: jump, camYaw, busy }, dt, groundP, solids);
+      const sneak = input.sneak && !player.swimming;
+      sneakNow += ((sneak ? 1 : 0) - sneakNow) * Math.min(1, dt * 12);
+      const ox = player.x, oz = player.z;
+      const ev = stepPlayer(player, { mx, mz, run: run && !sneak, jumpPressed, jumpHeld: jump, camYaw, busy, sneak }, dt, groundP, solids);
+      const moved = Math.hypot(player.x - ox, player.z - oz);
+      if (moved < 1) guide.walked += moved;
       // 落ちたときのけが
       if (ev === "land" && minVy < -16) damage(Math.ceil((-minVy - 16) / 2), "高いところから落ちて");
       if (ev === "land" || player.swimming) minVy = 0;
@@ -2165,7 +2313,7 @@ export function createSands(
         else regenT = 0;
         if (food <= 0) {
           starveT += dt;
-          if (starveT >= 5) { starveT = 0; if (hp > 1) { hp -= 1; hurtFlash = 0.4; sound.hurt(); } say("おなかがすいて力が出ない…(Q で食べる)", 3, "starve"); }
+          if (starveT >= 5) { starveT = 0; if (hp > 1) { hp -= 1; hurtFlash = 0.4; sound.hurt(); } say("おなかがすいて力が出ない…何か食べよう", 3, "starve"); }
         } else starveT = 0;
         if (food < 5 && food > 0) say("おなかがすいてきた。Q か「食べる」で食べよう", 3, "hungry");
       }
@@ -2197,6 +2345,13 @@ export function createSands(
         refill();
         updateLod(player.x, player.z);
         checkRegion(false);
+        updateGuide();
+      }
+      for (const [k, p] of picks) { p.t -= dt; if (p.t <= 0) picks.delete(k); }
+      // 夜が近づいたら知らせる
+      if (!free()) {
+        if (dayT > 0.7 && dayT < 0.75 && nightWarn !== 1) { nightWarn = 1; say("もうすぐ夜。たいまつのそばや、かこまれた家の中なら安全", 4, "nightsoon"); }
+        else if (dayT > 0.3 && dayT < 0.7) nightWarn = 0;
       }
       // 探知機: いちばん近い、まだ見つけていないお宝との距離
       let best = Infinity;
@@ -2397,6 +2552,12 @@ export function createSands(
       if (free()) { if (!isUpgrade(rc.out)) stock[rc.out] = (stock[rc.out] ?? 0) + rc.n; } // 自由に建てるモードは材料がいらない
       else if (!craftItem(stock, rc)) return false;
       if (isUpgrade(rc.out)) ups.add(rc.out);
+      else {
+        guide.got[rc.out] = (guide.got[rc.out] ?? 0) + rc.n;
+        if (holdable(rc.out)) putInBar(rc.out);
+        const p = picks.get(rc.out); picks.delete(rc.out); picks.set(rc.out, { n: (p?.n ?? 0) + rc.n, t: 2.6 });
+      }
+      updateGuide();
       refill();
       sound.clink();
       save();
@@ -2404,6 +2565,21 @@ export function createSands(
       return true;
     },
     eat: doEat,
+    assign: (it) => {
+      if (it !== "shovel" && !holdable(it)) return;
+      const j = bar.indexOf(it);
+      if (j === slot) return;
+      if (j >= 0) bar[j] = bar[slot];
+      bar[slot] = it;
+      heldSlot = undefined;
+      emit(); save();
+    },
+    skipGuide: () => {
+      if (guide.step >= STEPS.length) return;
+      guide.step++;
+      updateGuide();
+      emit(); save();
+    },
     trade: (i) => {
       if (!trade) return;
       const o = VILLAGERS[trade.vi].offers[i];
