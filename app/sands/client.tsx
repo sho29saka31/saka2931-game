@@ -4,8 +4,9 @@ import { btn } from "../components/GameShell";
 import { hasWebGL, HoldButton, Stage3D, useIsTouch } from "../components/Stage3D";
 import { useBest } from "../components/useBest";
 import { FpsBadge, QualityMenu } from "../components/QualityMenu";
+import { CONTROL_HINT, CONTROL_LABEL, DEFAULT_SETUP, LOOK_SPEEDS, QUALITY_HINT, loadSetup, saveSetup, type Control, type Setup } from "./setup";
 import { TouchStick } from "../components/TouchPad";
-import { loadQuality } from "../components/quality";
+import { QUALITY_LABEL, loadQuality, type QualityPref } from "../components/quality";
 import type { GfxInfo } from "../components/gfx";
 import { DEFS } from "./treasures";
 import type { Handle, Hud, Save } from "./engine";
@@ -56,7 +57,13 @@ export default function Client() {
   const [muted, setMuted] = useState(false);
   const [saved, setSaved] = useState<Save | null>(null);
   const [best, submitBest] = useBest("sands-best", true);
-  const touch = useIsTouch();
+  const touchDevice = useIsTouch();
+  const [setup, setSetup] = useState<Setup>(DEFAULT_SETUP);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const setupRef = useRef<Setup>(DEFAULT_SETUP);
+  setupRef.current = setup;
+  // 画面に出す操作ボタン:タッチを選んだか、自動でタッチの端末のとき
+  const touch = setup.control === "touch" || (setup.control === "auto" && touchDevice);
   const submitted = useRef(false);
   const [info, setInfo] = useState<GfxInfo | null>(null);
   const [showFps, setShowFps] = useState(false);
@@ -80,6 +87,10 @@ export default function Client() {
     setMuted(localStorage.getItem("sands-muted") === "1");
     setSaved(loadSave());
     setShowFps(localStorage.getItem("game3d-fps") === "1");
+    const st = loadSetup();
+    if (st) setSetup(st);
+    else setSetup({ ...DEFAULT_SETUP, quality: loadQuality() });
+    setSetupOpen(!st); // はじめて遊ぶときは設定の画面から
   }, []);
 
   useEffect(() => {
@@ -95,6 +106,7 @@ export default function Client() {
         onPadMenu: () => padMenu.current(),
         onLock: setLocked,
       });
+      handle.current.setLook(setupRef.current.look, setupRef.current.invert);
       setState("ok");
     }).catch(() => alive && setState("error"));
     return () => { alive = false; handle.current?.dispose(); handle.current = null; };
@@ -150,10 +162,21 @@ export default function Client() {
     const s = fresh ? null : loadSave();
     if (fresh) localStorage.removeItem(SAVE_KEY);
     submitted.current = !!s && s.found.length >= TOTAL;
+    handle.current?.setView(setupRef.current.fp);
     handle.current?.start(s);
     setSaved(s);
   }, []);
-  padStart.current = () => { const s = loadSave(); start(!(s && s.found.length > 0)); };
+  const applySetup = useCallback((st: Setup) => {
+    setSetup(st);
+    saveSetup(st);
+    const h = handle.current;
+    if (h) { h.setQuality(st.quality); h.setLook(st.look, st.invert); }
+  }, []);
+  const closeSetup = () => { applySetup(setupRef.current); setSetupOpen(false); };
+  padStart.current = () => {
+    if (setupOpen) { closeSetup(); return; }
+    const s = loadSave(); start(!(s && s.found.length > 0));
+  };
 
   const toggleMute = () => {
     const m = !muted;
@@ -243,7 +266,7 @@ export default function Client() {
                   <div className="pointer-events-none absolute inset-x-0 top-[22%] px-4 text-center text-base font-bold text-amber-100 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] sm:text-xl">{hud.toast}</div>
                 )}
                 {hud.swimming && <div className="pointer-events-none absolute inset-x-0 bottom-24 text-center text-xs text-white/80">泳いでいます(ジャンプで上がる)</div>}
-                {!touch && !locked && !hud.done && !menu && (
+                {!touch && setup.control !== "pad" && !locked && !hud.done && !menu && (
                   <div className="pointer-events-none absolute inset-x-0 bottom-14 text-center text-[11px] text-white/75">画面をクリックするとマウスで視点を動かせます。左クリックで掘る・こわす・木を切る、右クリックで盛る・置く(Esc で解除)</div>
                 )}
                 {hud.done && !hud.toast && (
@@ -288,7 +311,10 @@ export default function Client() {
                 <div className="w-full max-w-xl rounded-xl bg-stone-900/90 p-4 shadow-xl">
                   <div className="flex items-center justify-between">
                     <div className="text-base font-bold">持ち物とクラフト</div>
-                    <button type="button" className="rounded-md border border-white/40 px-3 py-1 text-sm hover:bg-white/10" onClick={() => setMenu(false)}>閉じる{touch ? "" : "(E)"}</button>
+                    <div className="flex gap-2">
+                      <button type="button" className="rounded-md border border-white/40 px-3 py-1 text-sm hover:bg-white/10" onClick={() => setSetupOpen(true)}>設定</button>
+                      <button type="button" className="rounded-md border border-white/40 px-3 py-1 text-sm hover:bg-white/10" onClick={() => setMenu(false)}>閉じる{touch ? "" : "(E)"}</button>
+                    </div>
                   </div>
                   <div className="mt-3 grid grid-cols-4 gap-1.5 text-xs">
                     {MATERIALS.map((k) => (
@@ -316,7 +342,16 @@ export default function Client() {
               </div>
             )}
             {showFps && info && <FpsBadge fps={info.fps} level={info.level} scale={info.scale} />}
-            {state === "ok" && !playing && (
+            {state === "ok" && setupOpen && (
+              <SetupPanel
+                value={setup}
+                touchDevice={touchDevice}
+                playing={!!playing}
+                onChange={applySetup}
+                onDone={closeSetup}
+              />
+            )}
+            {state === "ok" && !playing && !setupOpen && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/30 px-6 text-center text-white">
                 <div className="text-2xl font-bold sm:text-3xl">すなの大地</div>
                 <div className="max-w-md text-xs leading-relaxed text-white/90 sm:text-sm">
@@ -328,6 +363,11 @@ export default function Client() {
                   <button className={hasSave ? "rounded-md border border-white/70 px-4 py-2 text-sm hover:bg-white/10" : `${btn} px-6 py-2.5 text-base`} onClick={() => start(true)}>はじめから</button>
                 </div>
                 {hasSave && <div className="text-[11px] text-white/75">「はじめから」を選ぶと、掘った地形も建てたものもお宝ももとに戻ります</div>}
+                <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-white/85">
+                  <span>画質 {QUALITY_LABEL[setup.quality]}・操作 {CONTROL_LABEL[setup.control]}・視点 {setup.fp ? "目線" : "うしろから"}</span>
+                  <button type="button" className="rounded-md border border-white/60 px-2.5 py-1 text-xs hover:bg-white/10" onClick={() => setSetupOpen(true)}>設定を変える</button>
+                </div>
+                {setup.control === "pad" && <div className="text-[11px] text-white/75">ゲームパッドのスタートボタンでもはじめられます</div>}
                 <div className="text-[11px] text-white/80">ベストクリアタイム {fmt(best)}</div>
               </div>
             )}
@@ -338,7 +378,7 @@ export default function Client() {
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
         <div className="text-gray-600">ベストクリアタイム <b className="font-mono text-gray-900">{fmt(best)}</b></div>
         <div className="flex flex-wrap items-center gap-2">
-          <QualityMenu onChange={(q) => handle.current?.setQuality(q)} />
+          <QualityMenu key={setup.quality} onChange={(q) => applySetup({ ...setupRef.current, quality: q })} />
           <label className="flex items-center gap-1 text-sm text-gray-700">
             <input type="checkbox" checked={showFps} onChange={(e) => { setShowFps(e.target.checked); localStorage.setItem("game3d-fps", e.target.checked ? "1" : "0"); }} />
             FPS
@@ -370,6 +410,72 @@ export default function Client() {
         <dt className="font-medium text-gray-900">画質</dt><dd>画質を上げると、舞い上がる砂粒や崩れる砂の量、影、映り込み、遠くの地形の細かさが増えます。「自動」は動きが重いと解像度と画質を下げます。草や岩の量は次に開いたときから変わります</dd>
         <dt className="font-medium text-gray-900">保存</dt><dd>掘った地形、建てたもの、持ち物、見つけたお宝はこのブラウザに自動で保存され、「つづきから」で再開できます</dd>
       </dl>
+    </div>
+  );
+}
+
+const seg = (on: boolean) =>
+  `rounded-md border px-2.5 py-1.5 text-xs sm:text-sm ${on ? "border-amber-200 bg-amber-300 font-bold text-stone-900" : "border-white/40 bg-white/10 text-white hover:bg-white/20"}`;
+const QUALITY_ORDER: QualityPref[] = ["auto", "low", "mid", "high", "ultra"];
+const CONTROL_ORDER: Control[] = ["auto", "touch", "mouse", "pad"];
+
+/** はじめる前(と遊んでいる途中)に、画質と操作方法を選ぶ画面。選んだものは保存して次回も使う。 */
+function SetupPanel({ value, touchDevice, playing, onChange, onDone }: {
+  value: Setup; touchDevice: boolean; playing: boolean; onChange: (s: Setup) => void; onDone: () => void;
+}) {
+  const set = (p: Partial<Setup>) => onChange({ ...value, ...p });
+  const autoIs = touchDevice ? "タッチ" : "キーボードとマウス";
+  return (
+    <div className="absolute inset-0 z-20 flex items-start justify-center overflow-y-auto bg-black/60 p-3 text-white sm:items-center" onPointerDown={(e) => e.stopPropagation()}>
+      <div className="w-full max-w-lg rounded-xl bg-stone-900/90 p-4 shadow-xl">
+        <div className="text-base font-bold">{playing ? "設定" : "はじめる前に"}</div>
+        <div className="mt-0.5 text-[11px] text-white/70">選んだ内容はこのブラウザに保存され、次からもこのまま遊べます。あとから「設定を変える」でいつでも変えられます。</div>
+
+        <div className="mt-3 text-sm font-bold">画質</div>
+        <div className="mt-1 flex flex-wrap gap-1.5">
+          {QUALITY_ORDER.map((q) => (
+            <button key={q} type="button" className={seg(value.quality === q)} onClick={() => set({ quality: q })}>{QUALITY_LABEL[q]}</button>
+          ))}
+        </div>
+        <div className="mt-1 text-[11px] text-white/75">{QUALITY_HINT[value.quality]}{value.quality === "auto" ? "" : "。重いと感じたら下げてください"}</div>
+
+        <div className="mt-3 text-sm font-bold">操作方法</div>
+        <div className="mt-1 flex flex-wrap gap-1.5">
+          {CONTROL_ORDER.map((c) => (
+            <button key={c} type="button" className={seg(value.control === c)} onClick={() => set({ control: c })}>{CONTROL_LABEL[c]}</button>
+          ))}
+        </div>
+        <div className="mt-1 text-[11px] text-white/75">
+          {value.control === "auto" ? `${CONTROL_HINT.auto}(この端末では${autoIs})` : CONTROL_HINT[value.control]}
+          {value.control === "pad" ? "。つないでボタンを一度押すと使えます" : ""}
+        </div>
+
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <div>
+            <div className="text-sm font-bold">視点</div>
+            <div className="mt-1 flex flex-wrap gap-1.5">
+              <button type="button" className={seg(!value.fp)} onClick={() => set({ fp: false })}>うしろから</button>
+              <button type="button" className={seg(value.fp)} onClick={() => set({ fp: true })}>目線(一人称)</button>
+            </div>
+          </div>
+          <div>
+            <div className="text-sm font-bold">視点を動かす速さ</div>
+            <div className="mt-1 flex flex-wrap gap-1.5">
+              {LOOK_SPEEDS.map((l) => (
+                <button key={l.v} type="button" className={seg(Math.abs(value.look - l.v) < 0.01)} onClick={() => set({ look: l.v })}>{l.label}</button>
+              ))}
+            </div>
+          </div>
+        </div>
+        <label className="mt-2 flex items-center gap-2 text-xs">
+          <input type="checkbox" checked={value.invert} onChange={(e) => set({ invert: e.target.checked })} />
+          視点の上下を反転する
+        </label>
+
+        <div className="mt-4 flex justify-end">
+          <button type="button" className="rounded-md bg-amber-400 px-5 py-2 text-sm font-bold text-stone-900 hover:bg-amber-300" onClick={onDone}>{playing ? "閉じる" : "決定"}</button>
+        </div>
+      </div>
     </div>
   );
 }

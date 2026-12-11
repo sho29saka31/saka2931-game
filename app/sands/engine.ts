@@ -43,6 +43,10 @@ export type Handle = {
   /** RECIPES の番号のものを作る。作れたら true */
   craft: (i: number) => boolean;
   toggleView: () => void;
+  /** 一人称(true)か、うしろから(false)か */
+  setView: (fp: boolean) => void;
+  /** 視点の速さ(1 がふつう)と上下の反転 */
+  setLook: (speed: number, invert: boolean) => void;
   /** 持ち物を開いている間は視点の固定を外す */
   menu: (open: boolean) => void;
   setMuted: (m: boolean) => void;
@@ -1177,9 +1181,10 @@ export function createSands(
   document.addEventListener("mouseup", onDocUp);
   document.addEventListener("mousemove", onLockMove);
   document.addEventListener("pointerlockchange", onLockChange);
+  let lookK = 1, lookInv = 1;
   function look(dx: number, dy: number) {
-    camYaw += dx * 0.01;
-    camPitch = clamp(camPitch + dy * 0.01, fp ? -1.35 : -0.3, fp ? 1.45 : 1.35);
+    camYaw += dx * 0.01 * lookK;
+    camPitch = clamp(camPitch + dy * 0.01 * lookK * lookInv, fp ? -1.35 : -0.3, fp ? 1.45 : 1.35);
     lastLook = clock;
   }
 
@@ -1975,6 +1980,10 @@ export function createSands(
       if (!fp) camPitch = clamp(camPitch, -0.3, 1.35);
       emit();
     },
+    setView: (v) => {
+      if (fp !== v) { fp = v; if (!fp) camPitch = clamp(camPitch, -0.3, 1.35); emit(); }
+    },
+    setLook: (speed, invert) => { lookK = clamp(speed, 0.3, 3); lookInv = invert ? -1 : 1; },
     menu: (open) => {
       menuOpen = open;
       if (open) { mouseDig = false; mousePile = false; if (locked()) document.exitPointerLock(); }
