@@ -39,7 +39,90 @@ export const MESAS = [
   { x: -120, z: -120, r: 14, hgt: 9, name: "星の台地" },
   { x: -40, z: 150, r: 12, hgt: 7, name: "砂時計の台地" },
 ];
+/** 風の集落(平らにならしてあり、家が建っている) */
+export const VILLAGE = { x: -58, z: 14, r: 15, y: 3.8 };
+/** 砂の下の古い地下道。pts の順に掘り進み、rooms は広間(道のりの位置 s と半径)。 */
+export type Tunnel = { name: string; pts: [number, number][]; w: number; rooms: { s: number; r: number }[] };
+export const TUNNELS: Tunnel[] = [
+  { name: "砂の下の古道", pts: [[-26, 12], [-36, 0], [-50, -6], [-60, -18], [-72, -24]], w: 1.6, rooms: [{ s: 30, r: 3.6 }, { s: 999, r: 4.2 }] },
+  { name: "赤い谷の地下道", pts: [[58, 92], [72, 106], [88, 102], [102, 114], [108, 132]], w: 1.6, rooms: [{ s: 26, r: 3.4 }, { s: 999, r: 4.4 }] },
+];
+/** 地下道の天井より上の、入り口のスロープの長さ */
+export const RAMP = 7;
+/** 地下道の深さ(天井の上面=もとの地表から床まで) */
+export const TUNNEL_DEPTH = 3.5;
+const tunnelLen = (t: Tunnel) => { let L = 0; for (let i = 1; i < t.pts.length; i++) L += Math.hypot(t.pts[i][0] - t.pts[i - 1][0], t.pts[i][1] - t.pts[i - 1][1]); return L; };
+/** 地下道のどこにいるか: 道の中心からの距離 d と、入り口からの道のり s */
+export function tunnelAt(t: Tunnel, x: number, z: number) {
+  let best = Infinity, bs = 0, acc = 0;
+  for (let i = 1; i < t.pts.length; i++) {
+    const [ax, az] = t.pts[i - 1], [bx, bz] = t.pts[i];
+    const dx = bx - ax, dz = bz - az, L = Math.hypot(dx, dz);
+    const u = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / (L * L)));
+    const d = Math.hypot(x - (ax + dx * u), z - (az + dz * u));
+    if (d < best) { best = d; bs = acc + u * L; }
+    acc += L;
+  }
+  return { d: best, s: bs, len: acc };
+}
+/** 地下道の掘りこみの深さ(0 なら掘らない) */
+const TBOX = TUNNELS.map((t) => {
+  const xs = t.pts.map((p) => p[0]), zs = t.pts.map((p) => p[1]);
+  const m = Math.max(...t.rooms.map((r) => r.r), t.w) + 2;
+  return { x0: Math.min(...xs) - m, x1: Math.max(...xs) + m, z0: Math.min(...zs) - m, z1: Math.max(...zs) + m, len: tunnelLen(t) };
+});
+/** 地下道の床の高さ(道のり 0.5m ごと)。坂は 0.7 までにならす */
+let FLOORS: Float32Array[] | null = null;
+function floorAlong(ti: number, s: number) {
+  if (!FLOORS) {
+    FLOORS = TUNNELS.map((t, i) => {
+      const L = TBOX[i].len, n = Math.ceil(L / 0.5) + 1;
+      const raw = new Float32Array(n);
+      for (let k = 0; k < n; k++) {
+        const [x, z] = pointAt(t, k * 0.5);
+        raw[k] = surfaceHeight(x, z) - TUNNEL_DEPTH * smoothstep(0, RAMP, k * 0.5);
+      }
+      const f = raw.slice();
+      for (let k = 1; k < n; k++) f[k] = Math.min(f[k], f[k - 1] + 0.35);
+      for (let k = n - 2; k >= 0; k--) f[k] = Math.min(f[k], f[k + 1] + 0.35);
+      return f;
+    });
+  }
+  const f = FLOORS[ti];
+  const u = Math.max(0, Math.min(f.length - 1.001, s / 0.5)), k = Math.floor(u);
+  return f[k] + (f[k + 1] - f[k]) * (u - k);
+}
+/** 道のり s の地点 */
+export function pointAt(t: Tunnel, s: number): [number, number] {
+  for (let i = 1; i < t.pts.length; i++) {
+    const [ax, az] = t.pts[i - 1], [bx, bz] = t.pts[i];
+    const L = Math.hypot(bx - ax, bz - az);
+    if (s <= L || i === t.pts.length - 1) { const u = Math.max(0, Math.min(1, s / L)); return [ax + (bx - ax) * u, az + (bz - az) * u]; }
+    s -= L;
+  }
+  return t.pts[0];
+}
+export function tunnelDepth(x: number, z: number) {
+  let dep = 0;
+  for (let ti = 0; ti < TUNNELS.length; ti++) {
+    const t = TUNNELS[ti], bx = TBOX[ti];
+    if (x < bx.x0 || x > bx.x1 || z < bx.z0 || z > bx.z1) continue;
+    const p = tunnelAt(t, x, z);
+    let w = t.w;
+    for (const r of t.rooms) {
+      const rs = Math.min(r.s, bx.len);
+      const k = smoothstep(r.r + 3, 0, Math.abs(p.s - rs));
+      w = Math.max(w, t.w + (r.r - t.w) * k);
+    }
+    if (p.d > w + 0.6) continue;
+    const fl = floorAlong(ti, p.s);
+    dep = Math.max(dep, Math.max(0, surfaceHeight(x, z) - fl) * smoothstep(w + 0.6, w, p.d));
+  }
+  return dep;
+}
 export const REGIONS = [
+  { x: VILLAGE.x, z: VILLAGE.z, name: "風の集落" },
+  ...TUNNELS.map((t) => ({ x: t.pts[0][0], z: t.pts[0][1], name: `${t.name}の入り口` })),
   { x: OASIS.x, z: OASIS.z, name: "みどりのオアシス" },
   { x: MOUNT.x, z: MOUNT.z, name: "けわしい岩山" },
   { x: CANYON.x, z: CANYON.z, name: "赤い谷" },
@@ -102,6 +185,10 @@ function ridge(x: number, z: number) {
 
 /** 世界のどこでも使える地形の高さ(遠くの景色にも使う)。 */
 export function baseHeight(x: number, z: number) {
+  return surfaceHeight(x, z) - tunnelDepth(x, z);
+}
+/** 地下道を掘る前の地表 */
+export function surfaceHeight(x: number, z: number) {
   const mt = mountW(x, z), cn = canyonW(x, z);
   let h = 6 + fbm(x * 0.008 + 3, z * 0.008 - 7, 4) * 9;
   const d = dune(x, z);
@@ -120,6 +207,7 @@ export function baseHeight(x: number, z: number) {
     const k = smoothstep(m.r + 3, m.r, Math.hypot(x - m.x, z - m.z));
     h += k * m.hgt;
   }
+  h += (VILLAGE.y - h) * smoothstep(VILLAGE.r + 12, VILLAGE.r, Math.hypot(x - VILLAGE.x, z - VILLAGE.z));
   return h;
 }
 
@@ -213,9 +301,19 @@ export class Terrain {
         this.dirtD[k] = dd;
       }
     }
+    // 地下道の壁は、はじめの崩しで埋まらないように止めておく
+    const keep: number[] = [];
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const x = cellX(i), z = cellX(j);
+      if (tunnelDepth(x, z) > 0.01 || tunnelDepth(x + 1, z) > 0.01 || tunnelDepth(x - 1, z) > 0.01 || tunnelDepth(x, z + 1) > 0.01 || tunnelDepth(x, z - 1) > 0.01) {
+        const k = j * N + i;
+        if (!(this.lock[k] & 2)) { this.lock[k] |= 2; keep.push(k); }
+      }
+    }
     // 急すぎるところを先に崩しておき、落ち着いた形をもとの地表にする
     this.activateAll();
     for (let it = 0; it < 24 && this.list.length; it++) this.step(0.5);
+    for (const k of keep) this.lock[k] &= ~2;
     // ここで止める(さわったところだけがまた動く)
     this.list = [];
     this.active.fill(0);

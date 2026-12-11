@@ -3,20 +3,25 @@ import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import {
-  CELL, HALF, MAT, MAT_NAME, MESAS, N, NT, OASIS, ORE, ORE_NAME, REGIONS, SIZE, SPAWN, TILE, WATER, Terrain,
+  CELL, HALF, MAT, MAT_NAME, MESAS, N, NT, OASIS, ORE, ORE_NAME, REGIONS, SIZE, SPAWN, TILE, VILLAGE, WATER, Terrain,
   baseHeight, canyonW, cellX, fbm, greenAt, mesaAt, mountW, oreAt, smoothstep,
 } from "./terrain";
 import {
-  BLOCKS, Blocks, HOTBAR, ITEM_NAME, RECIPES, blockOf, blockY, craft as craftItem, soilOf, takeSoil,
-  type Block, type ItemId, type Stock,
+  BLOCKS, Blocks, FOOD, HOTBAR, ITEM_NAME, RECIPES, SOIL, UPGRADES, blockOf, blockY, craft as craftItem, isBlockItem, isUpgrade, soilOf, takeSoil,
+  type Block, type ItemId, type Stock, type Upgrade,
 } from "./blocks";
+import { WORLD_VERSION, chestLoot, worldBlocks } from "./world";
+import { BODY, DROPS, Farm, KIND_NAME, Life, VILLAGERS, farmable, stockText, type Creature, type Crop, type LifeEvent } from "./life";
 import { placeTreasures, type Treasure } from "./treasures";
 import { newPlayer, stepPlayer, type PlayerState, type Solids } from "./player";
 import { Gfx, type GfxInfo } from "../components/gfx";
 import type { Quality, QualityPref } from "../components/quality";
 import { edges, readPad } from "../components/pad";
 
-export type Mode = "dig" | "pile" | "place" | "break" | "chop" | null;
+export type Mode = "dig" | "pile" | "place" | "break" | "chop" | "hit" | "plant" | "reap" | null;
+/** 冒険(体力・おなか・夜の敵あり)か、自由に建てる(材料が減らない)か */
+export type Play = "survival" | "free";
+export type Trade = { vi: number; name: string; offers: { give: string; get: string; ok: boolean }[] };
 export type Hud = {
   started: boolean; found: number; total: number; time: number; clock: string; part: string;
   bag: number; cap: number; level: number; size: number; signal: number;
@@ -25,16 +30,27 @@ export type Hud = {
   toast: string | null; done: boolean; swimming: boolean; mode: Mode;
   foundIds: number[];
   slot: number; stock: Stock; fp: boolean; progress: number; ironShovel: boolean; bigBag: boolean; blocks: number;
+  play: Play; hp: number; food: number; dead: boolean; nearFurnace: boolean; trade: Trade | null;
+  ups: Upgrade[]; cave: boolean; night: boolean;
 };
 /** dig は左クリック(掘る・こわす・木を切る)、pile は右クリック(盛る・置く) */
 export type Input = { mx: number; mz: number; run: boolean; jump: boolean; dig: boolean; pile: boolean };
 export type Save = {
   found: number[]; time: number; terrain?: string; pos?: [number, number];
   stock?: Stock; blocks?: string; chopped?: number[]; up?: { shovel?: boolean; bag?: boolean };
+  play?: Play; hp?: number; food?: number; bed?: [number, number]; crops?: string; world?: number; ups?: Upgrade[]; day?: number;
 };
 export type Handle = {
   input: Input;
-  start: (save: Save | null) => void;
+  /** play ははじめからのときだけ使う */
+  start: (save: Save | null, play?: Play) => void;
+  /** いちばんおなかがふくれるものを食べる */
+  eat: () => void;
+  /** 集落の人と交換する(VILLAGERS の offers の番号) */
+  trade: (i: number) => void;
+  closeTrade: () => void;
+  /** 倒れたあとで起きる */
+  respawn: () => void;
   look: (dx: number, dy: number) => void;
   setSize: (i: number) => void;
   cycleSize: () => void;
@@ -208,9 +224,9 @@ class Sound {
     o.connect(g); g.connect(this.master); o.start(t); o.stop(t + len + 0.05);
   }
   /** ザクッという音(土の硬さで高さが変わる) */
-  crunch(hard: number, vol = 0.22) {
+  crunch(hard: number, vol = 0.22, at = 0) {
     if (!this.ctx || !this.master || !this.noise) return;
-    const t = this.ctx.currentTime;
+    const t = this.ctx.currentTime + at;
     const s = this.ctx.createBufferSource(); s.buffer = this.noise;
     const f = this.ctx.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = 700 + hard * 900 + Math.random() * 300; f.Q.value = 1.2;
     const g = this.ctx.createGain();
@@ -226,6 +242,20 @@ class Sound {
   splash() { this.tone(160, 0, 0.25, 0.08); }
   knock(hard: number) { this.tone(150 + hard * 260, 0, 0.09, 0.09, "triangle"); this.crunch(hard, 0.12); }
   place() { this.tone(120, 0, 0.12, 0.12); this.crunch(0.6, 0.12); }
+  /** たたかれた */
+  hurt() { this.tone(210, 0, 0.22, 0.12, "sawtooth"); this.tone(150, 0.05, 0.25, 0.1, "sawtooth"); this.crunch(0.2, 0.18); }
+  /** たたいた */
+  hit() { this.tone(105, 0, 0.11, 0.15, "square"); this.crunch(0.35, 0.2); }
+  /** スナカゲのうなり */
+  growl() { this.tone(68, 0, 0.7, 0.05, "sawtooth"); this.tone(73, 0.08, 0.6, 0.045, "sawtooth"); this.crunch(0, 0.06, 0.1); }
+  /** 砂にかえる */
+  crumble() { for (let i = 0; i < 4; i++) this.crunch(0.1, 0.1, i * 0.07); }
+  eat() { for (let i = 0; i < 3; i++) this.crunch(0.8, 0.12, i * 0.14); this.tone(520, 0.45, 0.12, 0.05, "triangle"); }
+  squeak() { this.tone(1900, 0, 0.08, 0.05, "triangle"); this.tone(2350, 0.06, 0.08, 0.04, "triangle"); }
+  bird() { const b = 2300 + Math.random() * 900, n = 2 + Math.floor(Math.random() * 3); for (let i = 0; i < n; i++) this.tone(b + (i % 2) * 380 + Math.random() * 120, i * 0.1, 0.07, 0.018, "sine"); }
+  cricket() { for (let i = 0; i < 3; i++) this.tone(4300, i * 0.055, 0.03, 0.01, "square"); }
+  sleep() { [392, 494, 587].forEach((f, i) => this.tone(f, i * 0.25, 1.4, 0.07)); }
+  trade() { this.clink(); this.tone(880, 0.12, 0.2, 0.05, "triangle"); }
   setWind(v: number) { if (this.wind && this.ctx) this.wind.gain.setTargetAtTime(v, this.ctx.currentTime, 0.4); }
   setFlow(v: number) { if (this.flow && this.ctx) this.flow.gain.setTargetAtTime(v, this.ctx.currentTime, 0.12); }
   setMuted(m: boolean) { this.muted = m; if (this.master && this.ctx) this.master.gain.setTargetAtTime(m ? 0 : 0.5, this.ctx.currentTime, 0.05); }
@@ -945,6 +975,42 @@ export function createSands(
         g.beginPath(); g.moveTo(S / 2, 16); g.lineTo(S - 16, S / 2); g.lineTo(S / 2, S - 16); g.lineTo(16, S / 2); g.closePath(); g.stroke();
         break;
       }
+      case "ruin": {
+        // すりへった古い石れんが(大きさのちがう石を組んだもの)
+        g.fillStyle = css(base, 0.55); g.fillRect(0, 0, S, S);
+        const rows = [0, 30, 66, 98, S];
+        for (let r0 = 0; r0 < rows.length - 1; r0++) {
+          let x = -((r0 * 23) % 40);
+          while (x < S) {
+            const w = 34 + rr() * 30;
+            g.fillStyle = css(base, 0.82 + rr() * 0.3);
+            g.beginPath(); g.roundRect(x + 2, rows[r0] + 2, w - 4, rows[r0 + 1] - rows[r0] - 4, 7); g.fill();
+            x += w;
+          }
+        }
+        speck(260, 1.4, 0.6, 1.1, 0.4);
+        g.strokeStyle = "rgba(60,50,40,0.5)"; g.lineWidth = 1.5;
+        g.beginPath(); g.moveTo(20, 10); g.lineTo(34, 40); g.lineTo(28, 62); g.moveTo(90, 70); g.lineTo(104, 92); g.stroke();
+        g.fillStyle = "rgba(110,130,70,0.35)"; for (let i = 0; i < 6; i++) { g.beginPath(); g.arc(rr() * S, S - rr() * 20, 4 + rr() * 6, 0, Math.PI * 2); g.fill(); }
+        break;
+      }
+      case "furnace": {
+        g.fillStyle = css(base, 0.5); g.fillRect(0, 0, S, S);
+        for (let y = 0; y < S; y += 21) for (let x = (y / 21) % 2 ? -16 : 0; x < S; x += 32) {
+          g.fillStyle = css(base, 0.85 + rr() * 0.3); g.beginPath(); g.roundRect(x + 2, y + 2, 28, 17, 3); g.fill();
+        }
+        g.fillStyle = "#1c1410"; g.beginPath(); g.moveTo(32, S - 10); g.lineTo(32, 70); g.arc(S / 2, 70, 32, Math.PI, 0); g.lineTo(96, S - 10); g.closePath(); g.fill();
+        g.fillStyle = "#ff8a30"; g.beginPath(); g.ellipse(S / 2, S - 22, 24, 12, 0, 0, Math.PI * 2); g.fill();
+        g.fillStyle = "#ffd27a"; g.beginPath(); g.ellipse(S / 2, S - 22, 12, 6, 0, 0, Math.PI * 2); g.fill();
+        break;
+      }
+      case "chest": {
+        for (let b = 0; b < 4; b++) { g.fillStyle = css(base, 0.85 + rr() * 0.25); g.fillRect(0, b * 32, S, 30); }
+        g.fillStyle = "#5a4a2a"; g.fillRect(0, 44, S, 10); g.fillRect(14, 0, 10, S); g.fillRect(S - 24, 0, 10, S);
+        g.fillStyle = "#e8c45a"; g.beginPath(); g.roundRect(S / 2 - 11, 40, 22, 26, 4); g.fill();
+        g.fillStyle = "#3a2a10"; g.fillRect(S / 2 - 2, 50, 4, 9);
+        break;
+      }
       default: // 土ブロック
         speck(420, 1.6, 0.7, 1.25, 0.5);
         speck(30, 3, 1.1, 1.4, 0.6);
@@ -956,6 +1022,7 @@ export function createSands(
     return tx;
   };
   const lampMats: THREE.MeshStandardMaterial[] = [];
+  const furnaceMats: THREE.MeshStandardMaterial[] = [];
   type BRender = { parts: { geo: THREE.BufferGeometry; mat: THREE.Material; shadow: boolean }[]; meshes: THREE.InstancedMesh[]; cap: number };
   const brs: BRender[] = BLOCKS.map((def, t) => {
     if (def.item === "torch") {
@@ -967,6 +1034,30 @@ export function createSands(
         meshes: [], cap: 0,
       };
     }
+    if (def.item === "bed") {
+      const frame = new THREE.MeshStandardMaterial({ color: 0x8a6440, roughness: 0.8 });
+      return {
+        parts: [
+          { geo: new RoundedBoxGeometry(0.96, 0.22, 0.96, 2, 0.04).translate(0.5, 0.11, 0.5), mat: frame, shadow: true },
+          { geo: new RoundedBoxGeometry(0.9, 0.14, 0.9, 2, 0.06).translate(0.5, 0.29, 0.5), mat: new THREE.MeshStandardMaterial({ color: def.color, roughness: 0.95 }), shadow: true },
+          { geo: new RoundedBoxGeometry(0.62, 0.1, 0.24, 2, 0.05).translate(0.5, 0.4, 0.82), mat: new THREE.MeshStandardMaterial({ color: 0xf1e6cf, roughness: 0.95 }), shadow: false },
+        ],
+        meshes: [], cap: 0,
+      };
+    }
+    if (def.item === "crystalc") {
+      const parts: THREE.BufferGeometry[] = [];
+      const rc = rng(5);
+      for (let i = 0; i < 6; i++) {
+        const h = 0.35 + rc() * 0.55, a = rc() * Math.PI * 2, d = i ? 0.12 + rc() * 0.18 : 0;
+        const c = new THREE.OctahedronGeometry(0.11 + rc() * 0.06, 0).scale(1, h / 0.15, 1).translate(0, h * 0.55, 0);
+        c.rotateZ((rc() - 0.5) * 0.7); c.rotateX((rc() - 0.5) * 0.7);
+        parts.push(c.translate(0.5 + Math.cos(a) * d, 0, 0.5 + Math.sin(a) * d));
+      }
+      const m = new THREE.MeshStandardMaterial({ color: def.color, emissive: def.color, emissiveIntensity: 0.6, roughness: 0.15, metalness: 0.1, transparent: true, opacity: 0.88, flatShading: true });
+      lampMats.push(m);
+      return { parts: [{ geo: mergeGeometries(parts)!, mat: m, shadow: false }], meshes: [], cap: 0 };
+    }
     const map = blockTex(t);
     let mat: THREE.Material;
     if (def.item === "glass") mat = new THREE.MeshStandardMaterial({ map, transparent: true, roughness: 0.05, metalness: 0, depthWrite: false });
@@ -975,7 +1066,21 @@ export function createSands(
       const m = new THREE.MeshStandardMaterial({ map, emissive: 0xffffff, emissiveMap: map, emissiveIntensity: 0.5, roughness: 0.3 });
       lampMats.push(m);
       mat = m;
-    } else mat = new THREE.MeshStandardMaterial({ map, roughness: def.item === "plank" ? 0.75 : 0.9 });
+    } else if (def.item === "furnace") {
+      // 火の口だけ光らせる
+      const c = document.createElement("canvas");
+      c.width = c.height = 128;
+      const g = c.getContext("2d")!;
+      g.fillStyle = "#000"; g.fillRect(0, 0, 128, 128);
+      const gr = g.createRadialGradient(64, 106, 2, 64, 100, 34);
+      gr.addColorStop(0, "#ffd27a"); gr.addColorStop(0.5, "#ff7a2a"); gr.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = gr; g.fillRect(0, 60, 128, 68);
+      const em = new THREE.CanvasTexture(c);
+      em.colorSpace = THREE.SRGBColorSpace;
+      const m = new THREE.MeshStandardMaterial({ map, emissive: 0xffffff, emissiveMap: em, emissiveIntensity: 1, roughness: 0.9 });
+      furnaceMats.push(m);
+      mat = m;
+    } else mat = new THREE.MeshStandardMaterial({ map, roughness: def.item === "plank" || def.item === "chest" ? 0.75 : 0.9 });
     return { parts: [{ geo: blockGeo, mat, shadow: def.item !== "glass" }], meshes: [], cap: 0 };
   });
   const envMats = brs.flatMap((b) => b.parts.map((p) => p.mat)).filter((m): m is THREE.MeshStandardMaterial => m instanceof THREE.MeshStandardMaterial);
@@ -1096,6 +1201,17 @@ export function createSands(
   const sound = new Sound();
   sound.muted = opts.muted;
 
+  // ---- 生き物と畑 ----
+  const LIGHT_ITEMS = new Set<ItemId>(["torch", "lamp", "furnace", "crystalc"]);
+  const life = new Life(scene, {
+    height: heightAt,
+    floor: (x, z, y, rr) => { const t = heightAt(x, z), b = blocks.floorAt(x, z, rr, y); return b > t ? b : t; },
+    wall: (x, z, y, rr, hh) => blocks.hits(x, z, rr, y, hh, 0.6),
+    lit: (x, z, rr) => lightBlocks.some((b) => LIGHT_ITEMS.has(BLOCKS[b.t].item) && Math.abs(b.ix + 0.5 - x) < rr && Math.abs(b.iz + 0.5 - z) < rr),
+  });
+  const farm = new Farm(scene);
+  let nightNow = 0;
+
   const input: Input = { mx: 0, mz: 0, run: false, jump: false, dig: false, pile: false };
   let camYaw = Math.PI * 0.15, camPitch = 0.38, camDist = 7.5, camDistNow = 7.5, lastLook = -10;
   const edge = edges();
@@ -1103,7 +1219,15 @@ export function createSands(
   let toast: string | null = null, toastT = 0, toastKey = "", toastCool = 0;
   let prevJump = false, size = 1, mode: Hud["mode"] = null, signal = 0, beepT = 0, crunchT = 0, terrainChanged = false;
   let mouseDig = false, mousePile = false, menuOpen = false;
-  let stock: Stock = {}, slot = 0, fp = false, upShovel = false, upBag = false, progress = 0, placeCool = 0;
+  let stock: Stock = {}, slot = 0, fp = false, progress = 0, placeCool = 0;
+  let ups = new Set<Upgrade>();
+  // 冒険のための体力(20 でハート10個)とおなか(20 で満腹)
+  let play: Play = "survival", hp = 20, food = 20, dead = false, regenT = 0, starveT = 0, minVy = 0, hurtFlash = 0;
+  let bed: [number, number] | null = null;
+  let trade: Trade | null = null;
+  let nearFurnace = false, cave = 0, hitCool = 0, seedAcc = 0, birdT = 4, cricketT = 2, prevPile = false, knockX = 0, knockZ = 0, farmT = 0;
+  const hinted = new Set<number>();
+  const free = () => play === "free";
   let progKey: unknown = null;
   const oreAcc = [0, 0, 0, 0];
   const ORE_ITEM: ItemId[] = ["stone", "iron", "gold", "crystal"];
@@ -1111,12 +1235,13 @@ export function createSands(
   const TREE_NAME = ["ヤシの木", "アカシアの木", "枯れ木"];
   const found = () => tobjs.filter((o) => o.got).length;
   const level = () => Math.min(8, Math.floor(found() / 3));
-  const cap = () => 8 + level() * 3 + (upBag ? 10 : 0);
-  const volRate = () => (2.1 + level() * 0.45) * (upShovel ? 1.7 : 1);
+  const cap = () => 8 + level() * 3 + (ups.has("bigBag") ? 10 : 0) + (free() ? 9000 : 0);
+  const volRate = () => (2.1 + level() * 0.45) * (ups.has("ironShovel") ? 1.7 : 1) * (free() ? 2 : 1);
   type Aim =
     | { kind: "ground"; x: number; y: number; z: number }
     | { kind: "block"; x: number; y: number; z: number; b: Block; n: [number, number, number] }
-    | { kind: "tree"; x: number; y: number; z: number; tree: Tree };
+    | { kind: "tree"; x: number; y: number; z: number; tree: Tree }
+    | { kind: "mob"; x: number; y: number; z: number; c: Creature };
   let aim: Aim | null = null;
   let nearTrees: Tree[] = [];
 
@@ -1208,9 +1333,13 @@ export function createSands(
       pos: [Math.round(player.x * 10) / 10, Math.round(player.z * 10) / 10],
       stock: st,
       chopped: trees.filter((t) => t.chopped).map((t) => t.id),
-      up: { shovel: upShovel, bag: upBag },
+      up: { shovel: ups.has("ironShovel"), bag: ups.has("bigBag") },
+      ups: [...ups], play, hp: Math.round(hp * 10) / 10, food: Math.round(food * 10) / 10, world: WORLD_VERSION,
+      day: Math.round(dayT * 1000) / 1000,
     };
     if (blocks.count) s.blocks = blocks.encode();
+    if (bed) s.bed = bed;
+    if (farm.crops.length) s.crops = farm.encode();
     if (terrainChanged || lastTerrain) {
       if (terrainChanged) { lastTerrain = tr.encode(); terrainChanged = false; }
       s.terrain = lastTerrain;
@@ -1230,6 +1359,9 @@ export function createSands(
     if (!aim || !started) return null;
     if (aim.kind === "block") return { what: ITEM_NAME[BLOCKS[aim.b.t].item], depth: 0 };
     if (aim.kind === "tree") return { what: TREE_NAME[aim.tree.kind], depth: 0 };
+    if (aim.kind === "mob") return { what: aim.c.kind === "villager" ? VILLAGERS[aim.c.vi].name : KIND_NAME[aim.c.kind], depth: 0 };
+    const crop = cropAt(aim);
+    if (crop) return { what: crop.g >= 1 ? "砂麦(実った)" : `砂麦(育ち ${Math.floor(crop.g * 100)}%)`, depth: 0 };
     const k = tr.idx(aim.x, aim.z), m = tr.mat(k);
     let what: string = MAT_NAME[m];
     if (m === MAT.ROCK) {
@@ -1244,7 +1376,8 @@ export function createSands(
       started, found: found(), total: tobjs.length, time: playTime, clock: pd.clock, part: pd.part,
       bag: soilOf(stock), cap: cap(), level: level(), size, signal, aim: aimInfo(), toast, done, swimming: player.swimming, mode,
       foundIds: tobjs.filter((o) => o.got).map((o) => o.t.id),
-      slot, stock: { ...stock }, fp, progress, ironShovel: upShovel, bigBag: upBag, blocks: blocks.count,
+      slot, stock: { ...stock }, fp, progress, ironShovel: ups.has("ironShovel"), bigBag: ups.has("bigBag"), blocks: blocks.count,
+      play, hp, food, dead, nearFurnace, trade, ups: [...ups], cave: cave > 0.5, night: nightNow > 0.4,
     });
   };
 
@@ -1277,6 +1410,22 @@ export function createSands(
       if (o.got || !o.open) continue;
       const x = (o.t.x - player.x) * k + W / 2, z = (o.t.z - player.z) * k + W / 2;
       g.fillStyle = "#ffe27a"; g.beginPath(); g.arc(x, z, 3, 0, Math.PI * 2); g.fill();
+    }
+    // 星読みに教わったお宝のありか
+    for (const o of tobjs) {
+      if (o.got || !hinted.has(o.t.id)) continue;
+      let x = (o.t.x - player.x) * k, z = (o.t.z - player.z) * k;
+      const d = Math.hypot(x, z), lim = W / 2 - 8;
+      if (d > lim) { x *= lim / d; z *= lim / d; }
+      g.strokeStyle = "#d9a8ff"; g.lineWidth = 2;
+      g.beginPath(); g.arc(x + W / 2, z + W / 2, 5 + Math.sin(clock * 4) * 1.2, 0, Math.PI * 2); g.stroke();
+    }
+    // 生き物
+    for (const c of life.list) {
+      const x = (c.x - player.x) * k + W / 2, z = (c.z - player.z) * k + W / 2;
+      if (x < 0 || z < 0 || x > W || z > W) continue;
+      g.fillStyle = c.kind === "shade" ? "#ff4d4d" : c.kind === "villager" ? "#7fc8ff" : "#fff6e0";
+      g.beginPath(); g.arc(x, z, c.kind === "shade" ? 2.6 : 2, 0, Math.PI * 2); g.fill();
     }
     g.translate(W / 2, W / 2);
     g.rotate(-player.yaw + Math.PI);
@@ -1316,7 +1465,7 @@ export function createSands(
     if (!silent) say(n, 2.6, "rg" + n);
   };
 
-  const start = (sv: Save | null) => {
+  const start = (sv: Save | null, pl?: Play) => {
     sound.init();
     sound.ctx?.resume().catch(() => {});
     tr.reset();
@@ -1325,6 +1474,10 @@ export function createSands(
     lastTerrain = "";
     if (sv?.terrain && tr.decode(sv.terrain)) lastTerrain = sv.terrain;
     if (sv?.blocks) for (const b of blocks.decode(sv.blocks)) holdB(b);
+    // 集落の家と地下道(はじめからのときと、まだ建っていない古い保存のとき)
+    if (!sv || (sv.world ?? 0) < WORLD_VERSION) {
+      for (const w of worldBlocks()) { const b = blocks.add(w.t, w.ix, w.iz, w.yq); if (b) holdB(b); }
+    }
     const chopped = new Set(sv?.chopped ?? []);
     for (const t of trees) { t.chopped = chopped.has(t.id); t.d.hidden = t.chopped; }
     refreshDirty();
@@ -1332,15 +1485,29 @@ export function createSands(
     for (const d of decos) placeDeco(d);
     const ids = new Set(sv?.found ?? []);
     tobjs.forEach((o) => { o.got = ids.has(o.t.id); o.g.visible = !o.got; });
+    hinted.clear();
     refreshTreasures();
     playTime = sv?.time ?? 0;
-    upShovel = !!sv?.up?.shovel; upBag = !!sv?.up?.bag;
+    play = sv ? (sv.play ?? "survival") : (pl ?? "survival");
+    ups = new Set((sv?.ups ?? []).filter((u) => (UPGRADES as string[]).includes(u)));
+    if (sv?.up?.shovel) ups.add("ironShovel");
+    if (sv?.up?.bag) ups.add("bigBag");
     stock = {};
     if (sv?.stock) for (const [k, v] of Object.entries(sv.stock)) if (k in ITEM_NAME && typeof v === "number" && v > 0 && Number.isFinite(v)) stock[k as ItemId] = v;
-    if (!sv) stock = { torch: 4, plank: 8 };
+    if (!sv) stock = { torch: 4, plank: 8, dates: 3 };
     const oldBag = (sv as { bag?: number } | null)?.bag;
     if (typeof oldBag === "number" && oldBag > 0) stock.sand = (stock.sand ?? 0) + oldBag;
+    refill();
+    hp = clamp(sv?.hp ?? 20, 1, 20); food = clamp(sv?.food ?? 20, 0, 20);
+    dead = false; regenT = 0; starveT = 0; knockX = 0; knockZ = 0; hurtFlash = 0;
+    bed = sv?.bed ?? null;
+    trade = null;
+    if (typeof sv?.day === "number" && Number.isFinite(sv.day)) dayT = ((sv.day % 1) + 1) % 1;
+    farm.decode(sv?.crops ?? "");
+    farm.sync(heightAt);
+    for (const c of [...life.list]) if (c.kind !== "villager") life.remove(c);
     oreAcc.fill(0);
+    seedAcc = 0;
     progress = 0; progKey = null;
     done = tobjs.every((o) => o.got);
     const [px, pz] = sv?.pos ?? SPAWN;
@@ -1354,8 +1521,14 @@ export function createSands(
     syncBlocks();
     lastRegion = "";
     checkRegion(true);
-    if (!sv || sv.found.length === 0) say("探知機の音が速くなるところを掘ってみよう。木や岩からは材料がとれる", 5);
+    if (!sv) say(free() ? "自由に建てるモード。材料は減らず、敵も出ません" : "探知機の音が速くなるところを掘ってみよう。夜はかげの生き物に気をつけて", 5);
+    else if (sv.found.length === 0) say("探知機の音が速くなるところを掘ってみよう。木や岩からは材料がとれる", 5);
     emit();
+  };
+  /** 自由に建てるモードでは、土のほかの材料をいつもいっぱいにしておく */
+  const refill = () => {
+    if (!free()) return;
+    for (const k of Object.keys(ITEM_NAME) as ItemId[]) if (!SOIL.includes(k) && (stock[k] ?? 0) < 500) stock[k] = 999;
   };
 
   // カメラは主人公にしっかりついていく。地面やブロックにめりこむときだけ近づける
@@ -1394,8 +1567,13 @@ export function createSands(
     const maxT = (fp ? 0 : camDistNow) + REACH + 1.5;
     const STEP = 0.06;
     let px = o.x, py = o.y, pz = o.z;
+    const hitC = life.ray(o, dir, maxT);
     for (let t = STEP; t <= maxT; t += STEP) {
       const x = o.x + dir.x * t, y = o.y + dir.y * t, z = o.z + dir.z * t;
+      if (hitC && t >= hitC.t) {
+        if (Math.hypot(x - ex, y - ey, z - ez) > REACH + 0.8) break;
+        return { kind: "mob", x, y, z, c: hitC.c };
+      }
       const b = blocks.count ? blocks.at(x, y, z) : null;
       if (b) {
         if (Math.hypot(x - ex, y - ey, z - ez) > REACH + 0.6) break;
@@ -1442,8 +1620,9 @@ export function createSands(
   };
 
   /** ブロックを置く場所 */
+  const cropAt = (a: Aim | null): Crop | null => (a && a.kind === "ground" ? farm.near(a.x, a.z, 0.6) : null);
   const placeTarget = () => {
-    if (!aim || aim.kind === "tree") return null;
+    if (!aim || aim.kind === "tree" || aim.kind === "mob") return null;
     if (aim.kind === "block") {
       const [nx, ny, nz] = aim.n;
       return { ix: aim.b.ix + nx, iz: aim.b.iz + nz, yq: aim.b.yq + ny * 4 };
@@ -1473,7 +1652,7 @@ export function createSands(
     ring.visible = false; dot.visible = false; ghost.visible = false;
     if (!aim || !started || menuOpen) return;
     const item = HOTBAR[slot];
-    if (item !== "shovel" && mode !== "break" && mode !== "chop" && aim.kind !== "tree") {
+    if (isBlockItem(item) && mode !== "break" && mode !== "chop" && aim.kind !== "tree" && aim.kind !== "mob") {
       const p = placeTarget();
       if (!p) return;
       ghost.visible = true;
@@ -1489,9 +1668,10 @@ export function createSands(
       ghostMat.color.set(mode === "break" ? 0xff8a3d : 0xffd27a);
       return;
     }
-    const cxz = aim.kind === "tree" ? { x: aim.tree.d.x, z: aim.tree.d.z } : aim;
-    ring.visible = true; dot.visible = aim.kind === "ground";
-    const rr = aim.kind === "tree" ? 0.75 * (1 - progress * 0.3) : SIZES[size];
+    const crop = cropAt(aim);
+    const cxz = aim.kind === "tree" ? { x: aim.tree.d.x, z: aim.tree.d.z } : aim.kind === "mob" ? { x: aim.c.x, z: aim.c.z } : crop ? crop : aim;
+    ring.visible = true; dot.visible = aim.kind === "ground" && !crop;
+    const rr = aim.kind === "tree" ? 0.75 * (1 - progress * 0.3) : aim.kind === "mob" ? BODY[aim.c.kind].r + 0.2 : crop ? 0.45 : item === "seeds" ? 0.35 : SIZES[size];
     const p = ringGeo.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i <= RING; i++) {
       const a = (i / RING) * Math.PI * 2;
@@ -1501,7 +1681,8 @@ export function createSands(
     p.needsUpdate = true;
     dot.position.set(cxz.x, heightAt(cxz.x, cxz.z) + 0.06, cxz.z);
     const m = tr.mat(tr.idx(cxz.x, cxz.z));
-    ringMat.color.set(aim.kind === "tree" ? 0x9ee26b : mode === "pile" ? 0x8fd0ff : m === MAT.ROCK ? 0xb8b8b8 : mode === "dig" ? 0xffb347 : 0xffffff);
+    ringMat.color.set(aim.kind === "mob" ? (aim.c.kind === "villager" ? 0x8fd0ff : 0xff6b6b) : crop ? 0xf2d35a : item === "seeds" ? 0x9ee26b
+      : aim.kind === "tree" ? 0x9ee26b : mode === "pile" ? 0x8fd0ff : m === MAT.ROCK ? 0xb8b8b8 : mode === "dig" ? 0xffb347 : 0xffffff);
   };
 
   const tmpCol = new THREE.Color();
@@ -1516,23 +1697,116 @@ export function createSands(
   };
   const add = (k: ItemId, v: number) => { stock[k] = (stock[k] ?? 0) + v; };
 
+  let reapLock = false;
+  const bedBlock = () => (bed ? blocks.column(Math.floor(bed[0]), Math.floor(bed[1]))?.find((b) => BLOCKS[b.t].item === "bed") ?? null : null);
+  const openChest = (b: Block) => {
+    const loot = chestLoot(b.ix, b.iz);
+    unholdB(b);
+    blocks.remove(b);
+    for (const [k, v] of Object.entries(loot)) add(k as ItemId, v as number);
+    burst(b.ix + 0.5, blockY(b) + 0.7, b.iz + 0.5, 0xf2c94c, 50, 0.07);
+    sound.chime();
+    say(`宝箱をあけた: ${stockText(loot, ITEM_NAME)}`, 4, `chest${b.ix},${b.iz}`);
+    save();
+  };
+  const useBed = (b: Block) => {
+    bed = [b.ix + 0.5, b.iz + 0.5];
+    if (nightNow > 0.35) {
+      dayT = 0.27;
+      life.crumbleAll([]);
+      if (!free()) hp = Math.min(20, hp + 6);
+      sound.sleep();
+      say("ぐっすり眠って朝になった。ここが目をさます場所になった", 3.6, "sleep");
+    } else say("ここを目をさます場所にした(夜に使うと朝まで眠れます)", 3, "bedset");
+    save();
+  };
+  const canPay = (g: Stock) => free() || Object.entries(g).every(([k, v]) => (stock[k as ItemId] ?? 0) >= (v as number) - 1e-6);
+  const tradeView = (vi: number): Trade => ({
+    vi, name: VILLAGERS[vi].name,
+    offers: VILLAGERS[vi].offers.map((o) => ({ give: stockText(o.give, ITEM_NAME), get: o.get === "hint" ? "お宝のありか" : stockText(o.get, ITEM_NAME), ok: canPay(o.give) })),
+  });
+  const openTrade = (vi: number) => {
+    trade = tradeView(vi);
+    menuOpen = true;
+    mouseDig = false; mousePile = false;
+    if (locked()) document.exitPointerLock();
+    sound.squeak();
+    emit();
+  };
+  const DIRS = ["北", "北東", "東", "南東", "南", "南西", "西", "北西"];
+  /** まだ見つけていない、いちばん近いお宝に印をつける */
+  const giveHint = () => {
+    let best: TObj | null = null, bd = Infinity;
+    for (const o of tobjs) {
+      if (o.got || hinted.has(o.t.id)) continue;
+      const d = Math.hypot(o.t.x - player.x, o.t.z - player.z);
+      if (d < bd) { bd = d; best = o; }
+    }
+    if (!best) return false;
+    hinted.add(best.t.id);
+    const ang = Math.atan2(best.t.x - player.x, -(best.t.z - player.z));
+    const di = ((Math.round(ang / (Math.PI / 4)) % 8) + 8) % 8;
+    say(`「${DIRS[di]}へ${Math.round(bd)}mほどの砂の下に、何かが眠っている」地図に印をつけた`, 5, "hint");
+    return true;
+  };
+
   // ---- 掘る・こわす・木を切る・盛る・置く ----
   const act = (dt: number, dig: boolean, pile: boolean) => {
     mode = null;
     if (placeCool > 0) placeCool -= dt;
+    if (hitCool > 0) hitCool -= dt;
+    const press = pile && !prevPile;
+    prevPile = pile;
+    if (!dig) reapLock = false;
     if (!aim || menuOpen) { progress = 0; progKey = null; return; }
     const gs = GRAINS[gfx.level].flow;
+    // 生き物: たたく、集落の人とは話す
+    if (aim.kind === "mob") {
+      progress = 0; progKey = null;
+      const c = aim.c;
+      if (dig) {
+        mode = "hit";
+        if (c.kind === "villager") { say(`${VILLAGERS[c.vi].name}です。右クリック(置く)で話しかけよう`, 2.4, "vtalk"); return; }
+        if (hitCool > 0) return;
+        hitCool = 0.45;
+        const dmg = ups.has("ironSword") ? 3 : ups.has("stoneSword") ? 2 : 1;
+        sound.hit();
+        burst(c.x, c.y + BODY[c.kind].h * 0.6, c.z, c.kind === "shade" ? 0x3a2e3c : 0xc8a676, 14, 0.06);
+        if (c.kind !== "shade") sound.squeak();
+        if (life.hurt(c, dmg, player.x, player.z)) {
+          const drop = DROPS[c.kind];
+          for (const [k, v] of Object.entries(drop)) add(k as ItemId, v as number);
+          burst(c.x, c.y + 0.8, c.z, c.kind === "shade" ? 0x4a3a50 : 0xd8c39a, c.kind === "shade" ? 70 : 30, 0.09);
+          if (c.kind === "shade") sound.crumble();
+          say(`${KIND_NAME[c.kind]}をたおした(${stockText(drop, ITEM_NAME)})`, 2.4, "kill" + c.kind);
+          save();
+        }
+        return;
+      }
+      if (press && c.kind === "villager") openTrade(c.vi);
+      return;
+    }
+    // 寝床と宝箱は使う(右クリック)
+    if (press && aim.kind === "block") {
+      const it = BLOCKS[aim.b.t].item;
+      if (it === "bed") { useBed(aim.b); return; }
+      if (it === "chest") { openChest(aim.b); return; }
+    }
+    if (dig && aim.kind === "block" && BLOCKS[aim.b.t].item === "chest") { openChest(aim.b); return; }
     if (dig && aim.kind === "block") {
       mode = "break";
       const b = aim.b, def = BLOCKS[b.t];
       if (progKey !== b) { progKey = b; progress = 0; }
-      progress += (dt * (upShovel ? 1.6 : 1)) / (0.2 + def.hard * 1.1);
+      progress += (dt * (ups.has("ironShovel") ? 1.6 : 1) * (free() ? 3 : 1)) / (0.2 + def.hard * 1.1);
       if (crunchT <= 0) { sound.knock(def.hard); crunchT = 0.22; }
       if (progress >= 1) {
         progress = 0; progKey = null;
+        if (def.item === "bed" && bed && Math.floor(bed[0]) === b.ix && Math.floor(bed[1]) === b.iz) bed = null;
         unholdB(b);
         blocks.remove(b);
-        add(def.item, 1);
+        if (def.drop) for (const [k, v] of Object.entries(def.drop)) add(k as ItemId, v as number);
+        else add(def.item, 1);
+        if (def.item === "crystalc") { sound.clink(); say("水晶を2個手に入れた", 1.8, "crystalc"); }
         burst(b.ix + 0.5, blockY(b) + 0.5, b.iz + 0.5, def.color, 40);
         sound.crunch(1, 0.3);
       }
@@ -1542,24 +1816,42 @@ export function createSands(
       mode = "chop";
       const tree = aim.tree;
       if (progKey !== tree) { progKey = tree; progress = 0; }
-      progress += (dt * (upShovel ? 1.5 : 1)) / (0.6 + tree.wood * 0.18);
+      progress += (dt * (ups.has("ironShovel") ? 1.5 : 1)) / (0.6 + tree.wood * 0.18);
       if (crunchT <= 0) { sound.knock(0.45); crunchT = 0.3; burst(aim.x, aim.y, aim.z, 0x8a6a45, 8, 0.05); }
       if (progress >= 1) {
         progress = 0; progKey = null;
         tree.chopped = true; tree.d.hidden = true;
         placeDeco(tree.d);
         add("wood", tree.wood);
+        if (tree.kind === 0) add("dates", 2);
         const g = heightAt(tree.d.x, tree.d.z);
         burst(tree.d.x, g + tree.h * 0.6, tree.d.z, tree.kind === 2 ? 0x7a6650 : 0x5f8236, 70, 0.1);
         sound.crunch(0.4, 0.3);
-        say(`木を${tree.wood}本手に入れた(持ち物 ${Math.round(stock.wood ?? 0)}本)`, 2.2, "wood");
+        say(tree.kind === 0 ? `木を${tree.wood}本と、ナツメヤシの実を2個手に入れた` : `木を${tree.wood}本手に入れた(持ち物 ${Math.round(stock.wood ?? 0)}本)`, 2.2, "wood");
         save();
       }
       return;
     }
     progress = 0; progKey = null;
     if (dig) {
-      if (aim.kind !== "ground") return;
+      if (aim.kind !== "ground" || reapLock) return;
+      // 畑の砂麦はかりとる
+      const crop = cropAt(aim);
+      if (crop) {
+        mode = "reap";
+        reapLock = true;
+        farm.take(crop);
+        farm.sync(heightAt);
+        if (crop.g >= 1) {
+          const sd = 1 + (Math.random() < 0.5 ? 1 : 0);
+          add("wheat", 2); add("seeds", sd);
+          say(`砂麦を2つ、種を${sd}つ手に入れた`, 2, "reap");
+        } else { add("seeds", 1); say("まだ育っていなかった(種が1つもどった)", 2, "reap0"); }
+        burst(crop.x, heightAt(crop.x, crop.z) + 0.5, crop.z, crop.g >= 1 ? 0xe0b64a : 0x6f9a3a, 20, 0.05);
+        sound.crunch(0.3, 0.2);
+        save();
+        return;
+      }
       mode = "dig";
       const rr = SIZES[size], area = (Math.PI * rr * rr) / 2;
       const room = Math.max(0, cap() - soilOf(stock));
@@ -1575,6 +1867,9 @@ export function createSands(
         return;
       }
       add("sand", vols[0] + vols[1]); add("dirt", vols[2]); add("clay", vols[3]); add("stone", vols[4]);
+      // 土の中には、ときどき砂麦の種がまじっている
+      seedAcc += vols[2];
+      if (seedAcc >= 1.4) { seedAcc -= 1.4; add("seeds", 1); say("土の中から砂麦の種が出てきた", 2, "seed"); }
       if (ore && vols[4] > 0) {
         oreAcc[ore] += vols[4];
         while (oreAcc[ore] >= ORE_VOL) {
@@ -1603,6 +1898,23 @@ export function createSands(
     }
     if (!pile) return;
     const item = HOTBAR[slot];
+    if (item === "seeds") {
+      mode = "plant";
+      if (placeCool > 0 || aim.kind !== "ground") return;
+      if ((stock.seeds ?? 0) < 1) { say("砂麦の種がありません。土を掘るか、集落の人と交換しよう", 2.6, "noseed"); return; }
+      const k = tr.idx(aim.x, aim.z);
+      if (!farmable(tr.mat(k)) || heightAt(aim.x, aim.z) < WATER + 0.05) { say("種は砂か土の上に植えられます", 2, "nofarm"); return; }
+      let wet = false;
+      for (let i = 0; i < 8 && !wet; i++) { const a = (i / 8) * Math.PI * 2; if (heightAt(aim.x + Math.cos(a) * 4, aim.z + Math.sin(a) * 4) < WATER) wet = true; }
+      if (!farm.plant(aim.x, aim.z, wet)) return;
+      if (!free()) stock.seeds = (stock.seeds ?? 0) - 1;
+      farm.sync(heightAt);
+      placeCool = 0.25;
+      sound.place();
+      burst(aim.x, aim.y + 0.1, aim.z, 0x86583a, 8, 0.04);
+      if (wet) say("水べの畑は早く育つ", 2, "wet");
+      return;
+    }
     if (item !== "shovel") {
       mode = "place";
       if (placeCool > 0) return;
@@ -1612,7 +1924,7 @@ export function createSands(
       if (!p || !canPlace(p, t)) return;
       const b = blocks.add(t, p.ix, p.iz, p.yq);
       if (!b) return;
-      stock[item] = (stock[item] ?? 0) - 1;
+      if (!free()) stock[item] = (stock[item] ?? 0) - 1;
       holdB(b);
       placeCool = 0.22;
       sound.place();
@@ -1621,12 +1933,12 @@ export function createSands(
     }
     if (aim.kind !== "ground") { say("土はブロックの上には盛れません", 1.6, "noPile"); return; }
     mode = "pile";
-    const have = soilOf(stock);
+    const have = free() ? 50 : soilOf(stock);
     if (have <= 0.01) { say("バッグが空です。まず掘ろう", 2, "empty"); return; }
     const rr = SIZES[size], area = (Math.PI * rr * rr) / 2;
     const v = tr.pile(aim.x, aim.z, rr, ((volRate() * 1.5) / area) * dt, have);
     if (v <= 1e-5) return;
-    takeSoil(stock, v);
+    if (!free()) takeSoil(stock, v);
     terrainChanged = true;
     const n = Math.min(60, Math.round(v * 200 * gs) + 1);
     const c = colOf(MAT.LOOSE);
@@ -1669,11 +1981,11 @@ export function createSands(
     const ll = -Math.sin(animPhase) * sw, lr = -ll;
     let bodyX = moving ? sp * 0.012 : 0;
     let bodyY = moving ? Math.abs(Math.sin(animPhase)) * 0.08 * sw : Math.sin(clock * 2) * 0.015;
-    if (mode === "dig" || mode === "break" || mode === "chop") {
+    if (mode === "dig" || mode === "break" || mode === "chop" || mode === "hit" || mode === "reap") {
       digPhase += dt * (mode === "dig" ? 9 : 12);
       const s = Math.sin(digPhase);
       ar = -0.9 + s * 0.7; al = -0.7 + s * 0.6; bodyX = 0.35 + s * 0.15;
-    } else if (mode === "pile" || mode === "place") {
+    } else if (mode === "pile" || mode === "place" || mode === "plant") {
       digPhase += dt * 7;
       const s = Math.sin(digPhase);
       ar = -1.4 + s * 0.5; al = -1.2 + s * 0.4; bodyX = 0.1;
@@ -1693,10 +2005,73 @@ export function createSands(
     if (slot !== heldSlot) {
       heldSlot = slot;
       const it = HOTBAR[slot];
-      if (it !== "shovel") (rig.held.material as THREE.MeshStandardMaterial).color.set(BLOCKS[blockOf(it)].color);
+      if (isBlockItem(it)) (rig.held.material as THREE.MeshStandardMaterial).color.set(BLOCKS[blockOf(it)].color);
+      else if (it === "seeds") (rig.held.material as THREE.MeshStandardMaterial).color.set(0xd9c27a);
     }
     rig.bag.scale.set(0.8 + fill * 0.5, 0.75 + fill * 0.65, 0.7 + fill * 0.8);
     rig.bag.position.z = -0.3 - fill * 0.12;
+  };
+
+  // ---- 体力・食べる・倒れる ----
+  const damage = (n: number, why: string) => {
+    if (free() || dead || n <= 0) return;
+    hp = Math.max(0, hp - n);
+    hurtFlash = 0.5;
+    sound.hurt();
+    if (hp <= 0) {
+      dead = true;
+      closeTrade();
+      say(`${why}倒れてしまった`, 999, "dead");
+      save();
+    }
+    emit();
+  };
+  const handleLife = (e: LifeEvent) => {
+    if (e.type === "attack") {
+      damage(e.dmg, "スナカゲにおそわれて");
+      knockX = e.kx * 8; knockZ = e.kz * 8;
+      burst(player.x, player.y + 1.2, player.z, 0x3a2e3c, 18, 0.06);
+    } else if (e.type === "growl") sound.growl();
+    else {
+      burst(e.x, e.y, e.z, 0x7a6a62, 60, 0.08);
+      if (Math.hypot(e.x - player.x, e.z - player.z) < 30) sound.crumble();
+    }
+  };
+  const doEat = () => {
+    if (!started || dead) return;
+    if (free()) { say("自由に建てるモードでは、おなかはへりません", 2, "eatfree"); return; }
+    if (food >= 19.5) { say("おなかはいっぱい", 1.6, "full"); return; }
+    const have = (Object.keys(FOOD) as ItemId[]).filter((k) => (stock[k] ?? 0) >= 1);
+    if (!have.length) { say("食べものがありません。動物、畑の砂麦、ヤシの木からとれます", 3, "nofood"); return; }
+    const need = 20 - food;
+    have.sort((a, b) => (FOOD[b] ?? 0) - (FOOD[a] ?? 0));
+    const k = have.find((o) => (FOOD[o] ?? 0) <= need + 1) ?? have[have.length - 1];
+    stock[k] = (stock[k] ?? 0) - 1;
+    food = Math.min(20, food + (FOOD[k] ?? 0));
+    sound.eat();
+    say(`${ITEM_NAME[k]}を食べた`, 1.8, "ate" + k);
+    emit();
+  };
+  const respawn = () => {
+    if (!dead) return;
+    const bb = bedBlock();
+    if (!bb) bed = null;
+    const [x, z] = bb ? [bb.ix + 0.5 + 1.1, bb.iz + 0.5] : SPAWN;
+    player = newPlayer(x, heightAt(x, z), z);
+    player.y = groundP(x, z);
+    hp = 20; food = Math.max(food, 14);
+    for (const k of SOIL) delete stock[k];
+    dead = false; knockX = 0; knockZ = 0; minVy = 0;
+    toast = null; toastT = 0; toastKey = "";
+    say(bb ? "寝床で目をさました。バッグの土はなくなった" : "キャンプで目をさました。バッグの土はなくなった", 3.4, "respawn");
+    save();
+    emit();
+  };
+  const closeTrade = () => {
+    if (!trade) return;
+    trade = null;
+    menuOpen = false;
+    emit();
   };
 
   const SIM = 1 / 90;
@@ -1736,14 +2111,27 @@ export function createSands(
       if (edge("menu", pad.y) && started) opts.onPadMenu?.();
       if (pad.rx || pad.ry) look(-pad.rx * 240 * dt, pad.ry * 150 * dt);
       if (edge("start", pad.start || pad.a) && !started) opts.onPadStart?.();
+      if (edge("eat", pad.start) && started && !dead) doEat();
+      if (edge("rsp", pad.a) && dead) respawn();
     }
+    if (dead) { mx = 0; mz = 0; run = false; jump = false; dig = false; pile = false; }
 
     if (started) {
       if (!done) playTime += dt;
       const jumpPressed = jump && !prevJump;
       prevJump = jump;
       const busy = dig || pile;
+      if (!player.onGround && !player.swimming) minVy = Math.min(minVy, player.vy); else if (player.onGround) minVy = 0;
       const ev = stepPlayer(player, { mx, mz, run, jumpPressed, jumpHeld: jump, camYaw, busy }, dt, groundP, solids);
+      // 落ちたときのけが
+      if (ev === "land" && minVy < -16) damage(Math.ceil((-minVy - 16) / 2), "高いところから落ちて");
+      if (ev === "land" || player.swimming) minVy = 0;
+      // たたかれて飛ばされる
+      if (Math.abs(knockX) + Math.abs(knockZ) > 0.05) {
+        const nx = player.x + knockX * dt, nz = player.z + knockZ * dt;
+        if (!solids.wall(nx, nz, player.y + 0.05) && groundP(nx, nz) < player.y + 0.6 && Math.abs(nx) < HALF - 3.2 && Math.abs(nz) < HALF - 3.2) { player.x = nx; player.z = nz; }
+        knockX *= Math.max(0, 1 - dt * 7); knockZ *= Math.max(0, 1 - dt * 7);
+      }
       if (fp) player.yaw = camYaw + Math.PI;
       for (const pl of pillars) {
         if (player.y > pl.top - 0.1) continue;
@@ -1767,12 +2155,46 @@ export function createSands(
         camYaw += d * Math.min(1, dt * 0.35);
       }
       placeCamera(dt);
-      aim = findAim();
+      aim = dead ? null : findAim();
       act(dt, dig, pile);
+      // 体力とおなか(冒険のときだけ)
+      if (!free() && !dead) {
+        const working = mode === "dig" || mode === "break" || mode === "chop" || mode === "hit";
+        food = Math.max(0, food - dt * (0.022 + (run && player.speed > 1 ? 0.03 : 0) + (working ? 0.025 : 0)));
+        if (food >= 16 && hp < 20) { regenT += dt; if (regenT >= 3) { regenT = 0; hp = Math.min(20, hp + 1); food = Math.max(0, food - 0.5); } }
+        else regenT = 0;
+        if (food <= 0) {
+          starveT += dt;
+          if (starveT >= 5) { starveT = 0; if (hp > 1) { hp -= 1; hurtFlash = 0.4; sound.hurt(); } say("おなかがすいて力が出ない…(Q で食べる)", 3, "starve"); }
+        } else starveT = 0;
+        if (food < 5 && food > 0) say("おなかがすいてきた。Q か「食べる」で食べよう", 3, "hungry");
+      }
+      if (hurtFlash > 0) hurtFlash -= dt;
+      // 生き物
+      const inVillage = Math.hypot(player.x - VILLAGE.x, player.z - VILLAGE.z) < VILLAGE.r;
+      life.manage(dt, player.x, player.z, nightNow, !free());
+      for (const e of life.update(dt, player.x, player.y, player.z, nightNow, !free(), inVillage || dead, clock)) handleLife(e);
+      if (trade) {
+        const v = life.villager(trade.vi);
+        if (!v || Math.hypot(v.x - player.x, v.z - player.z) > 5) closeTrade();
+      }
+      // 畑
+      farm.grow(dt);
+      farmT -= dt;
+      if (farmT <= 0) { farmT = 0.5; if (farm.crops.length) farm.sync(heightAt); }
+      // 屋根の下(地下道や家の中)は暗い
+      const roof = blocks.ceilAt(player.x, player.z, 0.05, player.y + 0.2);
+      cave += ((roof - player.y < 9 ? 1 : 0) - cave) * Math.min(1, dt * 2.5);
+      // まわりの音(昼は鳥、夜は虫)
+      birdT -= dt; cricketT -= dt;
+      if (birdT <= 0) { birdT = 4 + Math.random() * 7; if (nightNow < 0.2 && cave < 0.5 && !player.swimming) sound.bird(); }
+      if (cricketT <= 0) { cricketT = 0.7 + Math.random() * 1.8; if (nightNow > 0.5 && cave < 0.5) sound.cricket(); }
       slowT -= dt;
       if (slowT <= 0) {
         slowT = 0.5;
         nearTrees = trees.filter((t) => !t.chopped && Math.abs(t.d.x - player.x) < 16 && Math.abs(t.d.z - player.z) < 16);
+        nearFurnace = lightBlocks.some((b) => BLOCKS[b.t].item === "furnace" && Math.hypot(b.ix + 0.5 - player.x, blockY(b) - player.y, b.iz + 0.5 - player.z) < 5);
+        refill();
         updateLod(player.x, player.z);
         checkRegion(false);
       }
@@ -1876,6 +2298,7 @@ export function createSands(
     const sunDir = new THREE.Vector3(Math.cos(ang) * 0.8, elev, 0.5).normalize();
     const mood = moodAt(elev);
     const night = clamp(-elev * 4, 0, 1);
+    nightNow = night;
     skyU.top.value.copy(mood.top); skyU.hor.value.copy(mood.hor); skyU.sun.value.copy(sunDir); skyU.night.value = night;
     fog.color.copy(mood.hor);
     renderer.setClearColor(mood.hor);
@@ -1887,9 +2310,9 @@ export function createSands(
       for (const o of tobjs) o.mt.envMap = env;
       for (const m of envMats) m.envMap = env;
     }
-    hemi.color.copy(mood.amb); hemi.intensity = mood.hemi;
+    hemi.color.copy(mood.amb); hemi.intensity = mood.hemi * (1 - 0.72 * cave);
     const lightDir = elev > -0.05 ? sunDir : sunDir.clone().negate();
-    sun.color.copy(mood.light); sun.intensity = mood.li;
+    sun.color.copy(mood.light); sun.intensity = mood.li * (1 - 0.92 * cave);
     const focus = started ? new THREE.Vector3(player.x, player.y, player.z) : new THREE.Vector3(0, 8, 0);
     sun.position.copy(focus).addScaledVector(lightDir, 160);
     sun.target.position.copy(focus);
@@ -1898,16 +2321,18 @@ export function createSands(
     sky.position.copy(camera.position);
     stars.rotation.y = clock * 0.004;
     // 夜はヘッドライト
-    headlamp.intensity = started ? night * 70 : 0;
+    const lampOn = Math.max(night, cave);
+    headlamp.intensity = started ? lampOn * 70 : 0;
     rig.lamp.updateWorldMatrix(true, false);
     rig.lamp.getWorldPosition(headlamp.position);
     const ax = aim ? aim.x : player.x + Math.sin(player.yaw) * 6, az = aim ? aim.z : player.z + Math.cos(player.yaw) * 6;
     headlamp.target.position.set(ax, heightAt(ax, az), az);
-    (rig.lamp.material as THREE.MeshStandardMaterial).emissiveIntensity = night * 3;
+    (rig.lamp.material as THREE.MeshStandardMaterial).emissiveIntensity = lampOn * 3;
     lanternMat.emissiveIntensity = 0.3 + night * 3;
     lanternLight.intensity = night * 14;
     // ブロックの灯り
-    for (const m of lampMats) m.emissiveIntensity = 0.45 + night * 2.2;
+    for (const m of lampMats) m.emissiveIntensity = 0.45 + Math.max(night, cave) * 2.2;
+    for (const m of furnaceMats) m.emissiveIntensity = 0.9 + Math.sin(clock * 9) * 0.12 + Math.sin(clock * 23) * 0.08;
     lightT -= dt;
     if (lightT <= 0) {
       lightT = 0.25;
@@ -1926,9 +2351,10 @@ export function createSands(
       const b = l.userData.b as Block | null;
       if (!b) { l.intensity = 0; continue; }
       const def = BLOCKS[b.t], torch = def.item === "torch";
-      l.color.set(torch ? 0xffa850 : 0x9fe8ff);
+      const warm = torch || def.item === "furnace";
+      l.color.set(warm ? 0xffa850 : 0x9fe8ff);
       const flick = torch ? 0.85 + Math.sin(clock * 13 + b.ix) * 0.08 + Math.sin(clock * 29 + b.iz) * 0.07 : 1;
-      l.intensity = (1.5 + night * 13) * def.light * flick;
+      l.intensity = (1.5 + Math.max(night, cave) * 13) * def.light * flick;
     }
     waterMat.color.setRGB(lerp(0.08, 0.17, 1 - night), lerp(0.22, 0.52, 1 - night), lerp(0.3, 0.6, 1 - night));
     waterNorm.offset.set(clock * 0.004, clock * 0.0025);
@@ -1966,15 +2392,34 @@ export function createSands(
     cycleSlot: (d) => setSlot(slot + d),
     craft: (i) => {
       const rc = RECIPES[i];
-      if (!rc || (rc.out === "ironShovel" && upShovel) || (rc.out === "bigBag" && upBag)) return false;
-      if (!craftItem(stock, rc)) return false;
-      if (rc.out === "ironShovel") upShovel = true;
-      if (rc.out === "bigBag") upBag = true;
+      if (!rc || (isUpgrade(rc.out) && ups.has(rc.out))) return false;
+      if (rc.furnace && !nearFurnace && !free()) { say("炉のそば(5m 以内)で作れます", 2.4, "needFurnace"); return false; }
+      if (free()) { if (!isUpgrade(rc.out)) stock[rc.out] = (stock[rc.out] ?? 0) + rc.n; } // 自由に建てるモードは材料がいらない
+      else if (!craftItem(stock, rc)) return false;
+      if (isUpgrade(rc.out)) ups.add(rc.out);
+      refill();
       sound.clink();
       save();
       emit();
       return true;
     },
+    eat: doEat,
+    trade: (i) => {
+      if (!trade) return;
+      const o = VILLAGERS[trade.vi].offers[i];
+      if (!o || !canPay(o.give)) return;
+      if (o.get === "hint") { if (!giveHint()) { say("「もう砂の下には何も眠っていないようだ」", 3, "nohint"); return; } }
+      else for (const [k, v] of Object.entries(o.get)) add(k as ItemId, v as number);
+      if (!free()) for (const [k, v] of Object.entries(o.give)) stock[k as ItemId] = Math.max(0, (stock[k as ItemId] ?? 0) - (v as number));
+      refill();
+      sound.trade();
+      if (o.get !== "hint") say(`${stockText(o.get, ITEM_NAME)}を受けとった`, 2, "traded" + i);
+      trade = tradeView(trade.vi);
+      save();
+      emit();
+    },
+    closeTrade,
+    respawn,
     toggleView: () => {
       fp = !fp;
       if (!fp) camPitch = clamp(camPitch, -0.3, 1.35);
@@ -1993,6 +2438,7 @@ export function createSands(
     dispose: () => {
       cancelAnimationFrame(raf);
       if (started) save();
+      life.dispose();
       ro.disconnect();
       sound.close();
       cv.removeEventListener("pointerdown", onDown);
