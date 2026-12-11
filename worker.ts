@@ -10,7 +10,11 @@ const FLAG_URL = "https://saka2931.jp/api/maintenance/game";
 const CACHE_MS = 60_000;
 let cached: { active: boolean; at: number } | null = null;
 
-type Env = { MAINTENANCE_VIEWER_CODE?: string; FLAGS?: { get(key: string, options?: { cacheTtl?: number }): Promise<string | null> } };
+type Env = {
+  MAINTENANCE_VIEWER_CODE?: string;
+  FLAGS?: { get(key: string, options?: { cacheTtl?: number }): Promise<string | null> };
+  VIEWER_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
+};
 
 async function readFlag(env: Env): Promise<boolean> {
   try {
@@ -52,26 +56,47 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function viewerToken(code: string): Promise<string> {
+// Cookie は発行した時刻を含めて署名し、12時間で使えなくする(合言葉を変えなくても、古い Cookie は失効する)
+const VIEWER_MAX_AGE = 12 * 60 * 60;
+
+async function viewerToken(code: string, issuedAt: number): Promise<string> {
   const key = await crypto.subtle.importKey("raw", enc.encode(code), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode("maint-viewer:v1")));
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(`maint-viewer:v2:${issuedAt}`)));
   let bin = "";
   for (const b of sig) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `${issuedAt}.${btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`;
 }
 
-async function viewerOk(request: Request, env: { MAINTENANCE_VIEWER_CODE?: string }): Promise<{ ok: boolean; redirect?: Response }> {
+async function viewerCookieOk(code: string, got: string): Promise<boolean> {
+  const issuedAt = Number(got.slice(0, got.indexOf(".")));
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isInteger(issuedAt) || issuedAt > now + 60 || now - issuedAt > VIEWER_MAX_AGE) return false;
+  return timingSafeEqual(got, await viewerToken(code, issuedAt));
+}
+
+// 合言葉の総当たりを防ぐため、?viewer= の試行を IP ごとに数える(バインディングが無い環境や、数えられないときは制限しない)
+async function viewerLimited(request: Request, env: Env): Promise<boolean> {
+  const ip = request.headers.get("cf-connecting-ip");
+  if (!ip || !env.VIEWER_LIMITER) return false;
+  try {
+    return !(await env.VIEWER_LIMITER.limit({ key: `viewer:${ip}` })).success;
+  } catch {
+    return false;
+  }
+}
+
+async function viewerOk(request: Request, env: Env): Promise<{ ok: boolean; redirect?: Response }> {
   const code = env.MAINTENANCE_VIEWER_CODE;
   if (!code) return { ok: false };
   const url = new URL(request.url);
   const given = url.searchParams.get("viewer");
-  if (given !== null && timingSafeEqual(given, code)) {
+  if (given !== null && !(await viewerLimited(request, env)) && timingSafeEqual(given, code)) {
     url.searchParams.delete("viewer");
-    const token = await viewerToken(code);
-    return { ok: true, redirect: new Response(null, { status: 302, headers: { Location: url.toString(), "Set-Cookie": `maint-viewer=${token}; Path=/; HttpOnly; Secure; SameSite=Lax` } }) };
+    const token = await viewerToken(code, Math.floor(Date.now() / 1000));
+    return { ok: true, redirect: new Response(null, { status: 302, headers: { Location: url.toString(), "Set-Cookie": `maint-viewer=${token}; Path=/; Max-Age=${VIEWER_MAX_AGE}; HttpOnly; Secure; SameSite=Lax` } }) };
   }
   const got = /(?:^|; )maint-viewer=([^;]*)/.exec(request.headers.get("cookie") ?? "")?.[1];
-  return { ok: !!got && timingSafeEqual(got, await viewerToken(code)) };
+  return { ok: !!got && (await viewerCookieOk(code, got)) };
 }
 
 // どの応答にも付けるセキュリティヘッダー(vinext は next.config の headers を使わない可能性があるため、Worker で付ける)
