@@ -30,7 +30,8 @@
     "dev": "vite dev",
     "build": "vite build",
     "start": "vite preview",
-    "deploy": "vinext-cloudflare deploy"
+    "deploy": "vinext-cloudflare deploy",
+    "unity:sync": "node scripts/unity-sync.mjs"
   },
   "overrides": {
     "fflate": "0.7.5",

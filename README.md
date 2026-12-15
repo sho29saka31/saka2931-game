@@ -21,6 +21,25 @@ npm run deploy  # Cloudflare Workers へデプロイ
 
 データはすべてブラウザ内で処理され、サーバーには送信されません(ハイスコアはブラウザの localStorage に保存します)。
 
+## Unity 版(3D ゲーム)
+
+`/circuit` と `/island` には、[Unity](https://unity.com/) で作った版もあります(`unity/` フォルダ)。場面はすべて C# のコードから作るので、画像やモデルのファイルはありません。島の地形と光のかけらの場所、車と主人公の動きは、サイトの `track.ts`・`world.ts`・`player.ts` と同じ計算を C# に移したもので、three.js 版と一致します。
+
+- Unity のビルドが `public/unity/` にあるゲームは、Unity 版で開きます(「軽い版で遊ぶ」で three.js 版に切り替えられ、選んだほうをブラウザに覚えます)。ビルドが無いゲームは three.js 版のままです。
+- ページと Unity のやりとりは `app/components/unity.ts`(読み込み・画質の自動調整)と、各ゲームの `unity-engine.ts`(入力・ミニマップ)です。three.js 版と同じ操作で遊べます。
+- ビルドのファイルは Brotli で圧縮したまま置き、`worker.ts` が `Content-Encoding: br` を付けて返します。Cloudflare の静的ファイルは 1 ファイル 25 MB までです(`npm run unity:sync` が確かめます)。
+
+### ビルドの手順(Unity が入ったパソコンで)
+
+1. Unity Hub で Unity 6(LTS)と「Web Build Support」を入れ、`unity/` フォルダをプロジェクトとして開く(初回は `ProjectSettings/` と `.meta` ファイルが作られるので、リポジトリに入れる)。
+2. メニュー「S29 > WebGL でビルド(2つとも)」を選ぶ。コマンドラインなら
+   `Unity -batchmode -quit -projectPath unity -buildTarget WebGL -executeMethod S29.BuildScript.BuildAllWebGL`
+   (場面の作成、WebGL の設定、2つのゲームのビルドまで行い、`unity/Builds/WebGL/` に出力します)。
+3. `npm run unity:sync` を実行すると、ビルドが `public/unity/` に写され、`app/unity/builds.ts` が書き換わる。
+4. `npm run build` で確かめてから、コミットしてデプロイする。
+
+エディタで再生すると、ページが無くても自動で「高」画質で始まります(レースは自動で走り出しません。ゲームはページからの命令で動きます)。
+
 ## 環境変数
 
 | 変数 | 説明 |
