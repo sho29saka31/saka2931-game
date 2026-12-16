@@ -109,7 +109,22 @@ namespace S29
             if (Application.isBatchMode) EditorApplication.Exit(ok ? 0 : 1);
         }
 
-        static bool BuildAll()
+        /// <summary>
+        /// 1 つのゲームだけをビルドする入口(-game circuit または -game island)。
+        /// Unity 6.7 は同じ起動で続けてビルドすると、前のゲームの Build フォルダを「不要な成果物」として消すため、
+        /// 全部を作るときは、ゲームごとに別の起動で呼び、1 本できるたびに Builds/WebGL/<ゲーム> を別の場所へ退避して、最後に戻す。
+        /// </summary>
+        public static void BuildOneWebGL()
+        {
+            string game = null;
+            var args = System.Environment.GetCommandLineArgs();
+            for (int i = 0; i < args.Length - 1; i++) if (args[i] == "-game") game = args[i + 1];
+            bool ok = game != null && System.Array.IndexOf(Games, game) >= 0 && BuildAll(game);
+            if (game == null || System.Array.IndexOf(Games, game) < 0) Debug.LogError("[S29] -game circuit か -game island を指定してください");
+            if (Application.isBatchMode) EditorApplication.Exit(ok ? 0 : 1);
+        }
+
+        static bool BuildAll(string only = null)
         {
             if (EditorUserBuildSettings.activeBuildTarget != BuildTarget.WebGL)
                 EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.WebGL, BuildTarget.WebGL);
@@ -117,6 +132,7 @@ namespace S29
             MakeScenes();
             foreach (var game in Games)
             {
+                if (only != null && game != only) continue;
                 string outDir = "Builds/WebGL/" + game;
                 if (Directory.Exists(outDir)) Directory.Delete(outDir, true);
                 var opts = new BuildPlayerOptions

@@ -73,6 +73,8 @@ export type UnityOptions = {
  */
 export function loadUnityGame(container: HTMLElement, build: UnityBuild, opts: UnityOptions): UnityGame {
   const canvas = document.createElement("canvas");
+  // Unity 6.7 の読み込み(loader)は canvas を「#id」で探すため、id が必要
+  canvas.id = "unity-canvas";
   canvas.className = "absolute inset-0 h-full w-full outline-none";
   canvas.tabIndex = -1;
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
