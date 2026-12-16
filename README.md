@@ -31,14 +31,15 @@ npm run deploy  # Cloudflare Workers へデプロイ
 
 ### ビルドの手順(Unity が入ったパソコンで)
 
-1. Unity Hub で Unity 6(LTS)と「Web Build Support」を入れ、`unity/` フォルダをプロジェクトとして開く(初回は `ProjectSettings/` と `.meta` ファイルが作られるので、リポジトリに入れる)。
-2. メニュー「S29 > WebGL でビルド(2つとも)」を選ぶ。コマンドラインなら
-   `Unity -batchmode -quit -projectPath unity -buildTarget WebGL -executeMethod S29.BuildScript.BuildAllWebGL`
-   (場面の作成、WebGL の設定、2つのゲームのビルドまで行い、`unity/Builds/WebGL/` に出力します)。
+1. Unity Hub で Unity 6(LTS。いまのビルドは 6.7 / 6000.7.0f1)と「Web Build Support」を入れ、`unity/` フォルダをプロジェクトとして開く。
+2. コマンドラインで、ゲームごとに別の起動でビルドする(Unity 6.7 は同じ起動で続けてビルドすると、前のゲームの `Build` フォルダを消すため)。1 本できるたびに `unity/Builds/WebGL/<ゲーム>` を別の場所へ退避し、2 本そろったら戻す。
+   `Unity -batchmode -quit -projectPath unity -buildTarget WebGL -executeMethod S29.BuildScript.BuildOneWebGL -game circuit`
+   `Unity -batchmode -quit -projectPath unity -buildTarget WebGL -executeMethod S29.BuildScript.BuildOneWebGL -game island`
+   (場面の作成と WebGL の設定もここで行います。メニュー「S29 > WebGL でビルド(2つとも)」は、6.7 では先に作ったほうが消えることがあります)。
 3. `npm run unity:sync` を実行すると、ビルドが `public/unity/` に写され、`app/unity/builds.ts` が書き換わる。
 4. `npm run build` で確かめてから、コミットしてデプロイする。
 
-エディタで再生すると、ページが無くても自動で「高」画質で始まります(レースは自動で走り出しません。ゲームはページからの命令で動きます)。
+エディタで再生すると、ページが無くても自動で「高」画質で始まります。エディタではキーボードでも遊べます(レース: WASD・スペース・Shift、Enter でスタート、C で視点。島: WASD・Shift・スペース、右ドラッグで視点、Enter で開始)。
 
 ## 環境変数
 
