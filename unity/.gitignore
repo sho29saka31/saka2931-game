@@ -1,0 +1,19 @@
+# Unity が作る作業用のフォルダ(リポジトリに入れない)
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Bb]uilds/
+/[Bb]uild/
+*.csproj
+*.sln
+.vs/
+.idea/
+.DS_Store
+# エディタが作るシーン(コードから毎回作り直す)
+/Assets/S29/Scenes/
+/Assets/S29/Scenes.meta
+# エディタ・IDE が作る補助ファイル
+*.slnx
+.vscode/

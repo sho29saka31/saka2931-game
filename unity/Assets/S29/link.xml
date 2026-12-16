@@ -1,0 +1,5 @@
+<!-- ビルドでコードを削るとき(Managed Stripping Level: High)に、このゲームのコードは残す。
+     ページからは SendMessage("Bridge", "Cmd", ...) のように名前で呼ぶため。 -->
+<linker>
+  <assembly fullname="Assembly-CSharp" preserve="all" />
+</linker>

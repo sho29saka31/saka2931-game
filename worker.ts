@@ -10,7 +10,7 @@ const FLAG_URL = "https://saka2931.jp/api/maintenance/game";
 const CACHE_MS = 60_000;
 let cached: { active: boolean; at: number } | null = null;
 
-type Env = { MAINTENANCE_VIEWER_CODE?: string; FLAGS?: { get(key: string, options?: { cacheTtl?: number }): Promise<string | null> } };
+type Env = { MAINTENANCE_VIEWER_CODE?: string; ASSETS?: { fetch(req: Request): Promise<Response> }; FLAGS?: { get(key: string, options?: { cacheTtl?: number }): Promise<string | null> } };
 
 async function readFlag(env: Env): Promise<boolean> {
   try {
@@ -90,9 +90,39 @@ function withSecurityHeaders(res: Response): Response {
   return out;
 }
 
+// Unity(WebGL)のビルド(public/unity/)。Brotli で圧縮したまま置いてあるので、
+// 「Content-Encoding: br」を付けて、ブラウザに解いてもらう(Workers が二重に圧縮しないよう encodeBody: "manual")。
+const UNITY_TYPES: [RegExp, string][] = [
+  [/\.wasm\.br$/, "application/wasm"],
+  [/\.js\.br$/, "application/javascript"],
+  [/\.data\.br$/, "application/octet-stream"],
+  [/\.js$/, "application/javascript"],
+];
+
+async function serveUnity(request: Request, env: Env, pathname: string): Promise<Response> {
+  if (!env.ASSETS || (request.method !== "GET" && request.method !== "HEAD")) return new Response("Not Found", { status: 404 });
+  // 圧縮の指定を外して、置いたままの中身を受け取る
+  const res = await env.ASSETS.fetch(new Request(request.url, { method: request.method }));
+  if (!res.ok) return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store" } });
+  const type = UNITY_TYPES.find(([re]) => re.test(pathname))?.[1] ?? "application/octet-stream";
+  const headers = new Headers({
+    "Content-Type": type,
+    // ファイルの場所に中身のハッシュが入っているので、長く使い回してよい
+    "Cache-Control": "public, max-age=31536000, immutable",
+    ...SECURITY_HEADERS,
+  });
+  if (pathname.endsWith(".br")) {
+    headers.set("Content-Encoding", "br");
+    headers.set("Vary", "Accept-Encoding");
+    return new Response(res.body, { status: 200, headers, encodeBody: "manual" } as ResponseInit);
+  }
+  return new Response(res.body, { status: 200, headers });
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: unknown) {
     const { pathname } = new URL(request.url);
+    if (pathname.startsWith("/unity/")) return serveUnity(request, env, pathname);
     const exempt = pathname === "/robots.txt" || pathname === "/sitemap.xml" || pathname.startsWith("/_next/") || pathname === "/favicon.ico";
     if (!exempt) {
       const v = await viewerOk(request, env);

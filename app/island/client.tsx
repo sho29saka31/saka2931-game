@@ -8,6 +8,8 @@ import { TouchStick } from "../components/TouchPad";
 import { loadQuality } from "../components/quality";
 import type { GfxInfo } from "../components/gfx";
 import type { Handle, Hud, Save } from "./engine";
+import { hasUnity, loadEngine, switchEngine, type EngineKind } from "../components/engineChoice";
+import { UNITY_BUILDS } from "../unity/builds";
 
 const SAVE_KEY = "island-save";
 const fmt = (t: number | null) => {
@@ -43,6 +45,8 @@ export default function Client() {
   const [showFps, setShowFps] = useState(false);
   const [locked, setLocked] = useState(false);
   const padStart = useRef<() => void>(() => {});
+  const [engine, setEngine] = useState<EngineKind>("three");
+  const [progress, setProgress] = useState(0);
 
   useEffect(() => {
     setMuted(localStorage.getItem("island-muted") === "1");
@@ -54,20 +58,35 @@ export default function Client() {
   useEffect(() => {
     if (!hasWebGL()) { setState("nogl"); return; }
     let alive = true;
-    import("./engine").then(({ createIsland }) => {
-      if (!alive || !mount.current) return;
-      handle.current = createIsland(mount.current, mini.current, setHud, (s) => {
-        localStorage.setItem(SAVE_KEY, JSON.stringify(s));
-      }, {
-        quality: loadQuality(),
-        muted: localStorage.getItem("island-muted") === "1",
-        hint: localStorage.getItem("island-hint") !== "0",
-        onInfo: setInfo,
-        onPadStart: () => padStart.current(),
-        onLock: setLocked,
-      });
-      setState("ok");
-    }).catch(() => alive && setState("error"));
+    const kind = loadEngine("island");
+    setEngine(kind);
+    const save = (s: Save) => localStorage.setItem(SAVE_KEY, JSON.stringify(s));
+    const common = {
+      quality: loadQuality(),
+      muted: localStorage.getItem("island-muted") === "1",
+      hint: localStorage.getItem("island-hint") !== "0",
+      onInfo: setInfo,
+      onPadStart: () => padStart.current(),
+      onLock: setLocked,
+    };
+    const build = UNITY_BUILDS.island;
+    if (kind === "unity" && build) {
+      import("./unity-engine").then(({ createUnityIsland }) => {
+        if (!alive || !mount.current) return;
+        handle.current = createUnityIsland(mount.current, mini.current, setHud, save, build, {
+          ...common,
+          onProgress: setProgress,
+          onReady: () => alive && setState("ok"),
+          onError: () => alive && setState("error"),
+        });
+      }).catch(() => alive && setState("error"));
+    } else {
+      import("./engine").then(({ createIsland }) => {
+        if (!alive || !mount.current) return;
+        handle.current = createIsland(mount.current, mini.current, setHud, save, common);
+        setState("ok");
+      }).catch(() => alive && setState("error"));
+    }
     return () => { alive = false; handle.current?.dispose(); handle.current = null; };
   }, []);
 
@@ -139,7 +158,14 @@ export default function Client() {
         {(full) => (
           <>
             <div ref={mount} className="absolute inset-0" />
-            {state === "loading" && <div className="absolute inset-0 flex items-center justify-center text-sm text-white/80">島をつくっています…</div>}
+            {state === "loading" && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-sm text-white/80">
+                <div>島をつくっています…</div>
+                {engine === "unity" && (
+                  <div className="h-1.5 w-40 overflow-hidden rounded-full bg-white/20"><div className="h-full rounded-full bg-cyan-300" style={{ width: `${Math.round(progress * 100)}%` }} /></div>
+                )}
+              </div>
+            )}
             {state === "nogl" && <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-white">このブラウザでは3D表示(WebGL)が使えないため、遊べません。</div>}
             {state === "error" && <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-white">読み込みに失敗しました。ページを再読み込みしてください。</div>}
 
@@ -214,6 +240,11 @@ export default function Client() {
             <input type="checkbox" checked={showFps} onChange={(e) => { setShowFps(e.target.checked); localStorage.setItem("game3d-fps", e.target.checked ? "1" : "0"); }} />
             FPS
           </label>
+          {hasUnity("island") && (
+            <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={() => switchEngine("island", engine === "unity" ? "three" : "unity")}>
+              {engine === "unity" ? "軽い版で遊ぶ" : "Unity版で遊ぶ"}
+            </button>
+          )}
           <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={toggleHint}>{hint ? "ヒントを隠す" : "ヒントを出す"}</button>
           <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={toggleMute}>{muted ? "音を出す" : "音を消す"}</button>
         </div>
@@ -223,6 +254,7 @@ export default function Client() {
         <dt className="font-medium text-gray-900">ゲームパッド</dt><dd>左スティック 移動(大きく倒すか B/RT で走る)、右スティック 視点、A ジャンプ・滑空、スタートボタン はじめる</dd>
         <dt className="font-medium text-gray-900">スマホ</dt><dd>画面の左半分のどこかに指を置いて動かすと移動(大きく動かすと走る)、右下でジャンプ、右半分をなぞると視点が回ります</dd>
         <dt className="font-medium text-gray-900">画質</dt><dd>「自動」は動きが重いと解像度と画質を下げます。木や草の量は次に開いたときから変わります</dd>
+        {hasUnity("island") && <><dt className="font-medium text-gray-900">Unity版</dt><dd>Unity で作った、光や水面がより細かい版です。読み込みに時間がかかる、動きが重いときは「軽い版で遊ぶ」に切り替えられます。集めたかけらはどちらの版でも同じように引き継がれます</dd></>}
         <dt className="font-medium text-gray-900">保存</dt><dd>集めたかけらはこのブラウザに自動で保存され、「つづきから」で再開できます</dd>
       </dl>
     </div>
