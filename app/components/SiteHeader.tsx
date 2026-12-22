@@ -11,10 +11,10 @@ export function SiteHeader() {
           <Link href="/scratch" className="hover:text-gray-900">
             Scratch
           </Link>
-          <a href="https://saka2931.jp" className="hover:text-gray-900">
+          <a href="https://saka2931.jp" target="_blank" rel="noopener noreferrer" className="hover:text-gray-900">
             運営者情報
           </a>
-          <a href="https://tool.saka2931.jp" className="hover:text-gray-900">
+          <a href="https://tool.saka2931.jp" target="_blank" rel="noopener noreferrer" className="hover:text-gray-900">
             tool
           </a>
         </nav>
