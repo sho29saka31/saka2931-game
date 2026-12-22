@@ -16,8 +16,6 @@ export const ITEM_NAME: Record<ItemId, string> = {
 };
 /** 食べもの(ふえる満腹度、20 で満腹) */
 export const FOOD: Partial<Record<ItemId, number>> = { dates: 3, rawMeat: 2, cookedMeat: 7, bread: 6, wheat: 1 };
-/** 体積で数えるもの */
-export const VOLUME_ITEMS: ItemId[] = ["sand", "dirt", "clay", "stone"];
 export const SOIL: ItemId[] = ["sand", "dirt", "clay"];
 
 export type BlockDef = {
