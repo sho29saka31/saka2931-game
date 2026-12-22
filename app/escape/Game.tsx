@@ -1,9 +1,13 @@
 "use client";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { btn } from "../components/GameShell";
 import { combineItems, goalIndex, initial, itemDesc, move, run, select, type Level, type State } from "./core";
 import type { Art } from "./parts";
+import { loadUnityGame, type UnityGame } from "../components/unity";
+import { loadQuality } from "../components/quality";
+import { hasUnity, loadEngine, switchEngine, type EngineKind } from "../components/engineChoice";
+import { UNITY_BUILDS } from "../unity/builds";
 
 export const LEVELS = [
   { id: "easy", slug: "escape-easy", rank: "初級", room: "リビング" },
@@ -39,6 +43,9 @@ const CSS = `
 @keyframes esc-ripple{from{transform:translate(-50%,-50%) scale(.2);opacity:.55}to{transform:translate(-50%,-50%) scale(1);opacity:0}}
 @keyframes esc-up{from{transform:translateY(6px);opacity:0}to{transform:none;opacity:1}}
 .esc-fade{animation:esc-fade .28s ease-out}
+.esc-unity svg.esc-scene *{fill-opacity:0!important;stroke-opacity:0!important;filter:none!important}
+.esc-unity svg.esc-scene text{fill-opacity:1!important}
+.esc-unity svg.esc-scene .esc-hot:hover *:not(text):not(title),.esc-unity svg.esc-scene .esc-hot:focus-visible *:not(text):not(title){fill:#fff!important;fill-opacity:.16!important}
 .esc-pop{animation:esc-pop .45s ease-out}
 .esc-up{animation:esc-up .25s ease-out}
 `;
@@ -56,8 +63,43 @@ export function EscapeGame({ L, art }: { L: Level; art: Art }) {
   const [ripple, setRipple] = useState<{ x: number; y: number; k: number } | null>(null);
   const [showClear, setShowClear] = useState(false);
   const rippleK = useRef(0);
+  // 絵は Unity で描く(使えないときは SVG のまま)。SVG は透明にして、タップの当たり判定に使う
+  const [engine, setEngine] = useState<EngineKind>("three");
+  const [uReady, setUReady] = useState(false);
+  const [uDrawn, setUDrawn] = useState(false);
+  const [uError, setUError] = useState(false);
+  const [uProgress, setUProgress] = useState(0);
+  const uCont = useRef<HTMLDivElement>(null);
+  const uGame = useRef<UnityGame | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const lastSvg = useRef("");
   // 連打しても最新の状態から計算できるよう、state とは別に最新の値を持つ
   const cur = useRef<Save | null>(null);
+
+  // Unity の読み込み(この部屋の絵を描くだけで、謎や持ち物のしくみはこのページにある)。部屋の画面ができてから始める
+  const roomUp = !!save;
+  useEffect(() => {
+    const kind = loadEngine("escape");
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setEngine(kind);
+    const build = UNITY_BUILDS.escape;
+    if (kind !== "unity" || !build || !roomUp || !uCont.current) return;
+    let alive = true;
+    const g = loadUnityGame(uCont.current, build, {
+      quality: loadQuality(),
+      initExtra: "0",
+      onProgress: (p) => alive && setUProgress(p),
+      onError: () => alive && setUError(true),
+      onMsg: (m) => {
+        if (!alive) return;
+        if (m.t === "ready") setUReady(true);
+        else if (m.t === "drawn") setUDrawn(true);
+      },
+    });
+    g.canvas.style.pointerEvents = "none";
+    uGame.current = g;
+    return () => { alive = false; uGame.current = null; g.dispose(); setUReady(false); setUDrawn(false); lastSvg.current = ""; };
+  }, [roomUp]);
 
   // 読み込み(前回の続き・記録)
   useEffect(() => {
@@ -146,6 +188,16 @@ export function EscapeGame({ L, art }: { L: Level; art: Art }) {
   const viewDef = save ? L.views[save.s.view] : null;
   const scene = useMemo(() => (save ? art.views[save.s.view]?.({ s: save.s, a: act }) : null), [save, art, act]);
 
+  // いま画面にある SVG を、そのまま Unity に送って描いてもらう(同じ絵なら送らない)
+  useLayoutEffect(() => {
+    const el = svgRef.current, g = uGame.current;
+    if (!uReady || !el || !g) return;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">${el.innerHTML}</svg>`;
+    if (svg === lastSvg.current) return;
+    lastSvg.current = svg;
+    g.send(`svg|${btoa(unescape(encodeURIComponent(svg)))}`);
+  }, [scene, uReady]);
+
   if (!save) return <div className="mx-auto aspect-[4/3] max-w-xl animate-pulse rounded-xl bg-gray-200" />;
   const { s } = save;
 
@@ -178,15 +230,19 @@ export function EscapeGame({ L, art }: { L: Level; art: Art }) {
 
       {/* 部屋 */}
       <div
-        className="relative overflow-hidden rounded-xl bg-gray-900 shadow-lg ring-1 ring-black/10"
+        className={`relative overflow-hidden rounded-xl bg-gray-900 shadow-lg ring-1 ring-black/10 ${uDrawn ? "esc-unity" : ""}`}
         onPointerDown={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
           setRipple({ x: ((e.clientX - r.left) / r.width) * 100, y: ((e.clientY - r.top) / r.height) * 100, k: ++rippleK.current });
         }}
       >
-        <svg key={s.view} viewBox="0 0 400 300" className="esc-fade block w-full touch-manipulation" role="img" aria-label={viewDef?.name}>
+        <div ref={uCont} className="absolute inset-0" aria-hidden />
+        <svg ref={svgRef} key={s.view} viewBox="0 0 400 300" className={`esc-scene block w-full touch-manipulation ${uDrawn ? "relative" : "esc-fade relative"}`} role="img" aria-label={viewDef?.name}>
           {scene}
         </svg>
+        {engine === "unity" && !uDrawn && !uError && uProgress < 1 && (
+          <div className="pointer-events-none absolute bottom-0 left-0 h-1 bg-amber-300/80 transition-all" style={{ width: `${Math.round(uProgress * 100)}%` }} />
+        )}
         {ripple && (
           <span key={ripple.k} className="pointer-events-none absolute h-16 w-16 rounded-full border-2 border-white/80"
             style={{ left: `${ripple.x}%`, top: `${ripple.y}%`, animation: "esc-ripple .45s ease-out forwards" }} />
@@ -313,6 +369,11 @@ export function EscapeGame({ L, art }: { L: Level; art: Art }) {
                 <button className={btn} onClick={() => { setMenu(false); setIntro(true); }}>あらすじと遊び方</button>
                 <button className="rounded-md border border-red-300 px-3 py-2 text-sm text-red-700 hover:bg-red-50"
                   onClick={() => { if (confirm("最初からやり直しますか?(いまの進み具合は消えます)")) reset(); }}>最初からやり直す</button>
+                {hasUnity("escape") && (
+                  <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={() => switchEngine("escape", engine === "unity" ? "three" : "unity")}>
+                    {engine === "unity" ? "軽い版(SVG)で遊ぶ" : "Unity版で遊ぶ"}
+                  </button>
+                )}
                 <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={() => setMenu(false)}>閉じる</button>
               </div>
             </div>
