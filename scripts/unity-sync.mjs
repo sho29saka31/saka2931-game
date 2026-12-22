@@ -8,7 +8,7 @@ const ROOT = new URL("..", import.meta.url).pathname;
 const SRC = join(ROOT, "unity/Builds/WebGL");
 const DEST = join(ROOT, "public/unity");
 const OUT = join(ROOT, "app/unity/builds.ts");
-const GAMES = { circuit: "サンセット・サーキット", island: "ひかりの島" };
+const GAMES = { circuit: "サンセット・サーキット", island: "ひかりの島", sands: "すなの大地", escape: "脱出ゲーム" };
 // Cloudflare Workers の静的ファイルは 1 ファイル 25 MiB まで
 const LIMIT = 25 * 1024 * 1024;
 

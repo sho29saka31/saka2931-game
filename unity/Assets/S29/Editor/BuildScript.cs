@@ -18,7 +18,7 @@ namespace S29
     public static class BuildScript
     {
         const string SceneDir = "Assets/S29/Scenes";
-        static readonly string[] Games = { "circuit", "island" };
+        static readonly string[] Games = { "circuit", "island", "sands", "escape" };
 
         [MenuItem("S29/場面を作り直す")]
         public static void MakeScenes()
@@ -26,11 +26,13 @@ namespace S29
             Directory.CreateDirectory(SceneDir);
             MakeScene("circuit");
             MakeScene("island");
+            MakeScene("sands");
+            MakeScene("escape");
             AssetDatabase.SaveAssets();
             AssetDatabase.Refresh();
         }
 
-        static string ScenePath(string game) { return SceneDir + "/" + (game == "circuit" ? "Circuit" : "Island") + ".unity"; }
+        static string ScenePath(string game) { return SceneDir + "/" + (game == "circuit" ? "Circuit" : game == "island" ? "Island" : game == "escape" ? "Escape" : "Sands") + ".unity"; }
 
         static void MakeScene(string game)
         {
@@ -45,7 +47,9 @@ namespace S29
             var go = new GameObject("Bridge");
             go.AddComponent<Bridge>();
             if (game == "circuit") go.AddComponent<Circuit.CircuitGame>();
-            else go.AddComponent<Island.IslandGame>();
+            else if (game == "island") go.AddComponent<Island.IslandGame>();
+            else if (game == "escape") go.AddComponent<Escape.EscapeGame>();
+            else go.AddComponent<Sands.SandsGame>();
 
             // 霧の使い方を場面に残しておく(使わない霧のシェーダーがビルドで省かれないように)
             RenderSettings.fog = true;
@@ -110,7 +114,7 @@ namespace S29
         }
 
         /// <summary>
-        /// 1 つのゲームだけをビルドする入口(-game circuit または -game island)。
+        /// 1 つのゲームだけをビルドする入口(-game circuit / island / sands / escape)。
         /// Unity 6.7 は同じ起動で続けてビルドすると、前のゲームの Build フォルダを「不要な成果物」として消すため、
         /// 全部を作るときは、ゲームごとに別の起動で呼び、1 本できるたびに Builds/WebGL/<ゲーム> を別の場所へ退避して、最後に戻す。
         /// </summary>
@@ -120,7 +124,7 @@ namespace S29
             var args = System.Environment.GetCommandLineArgs();
             for (int i = 0; i < args.Length - 1; i++) if (args[i] == "-game") game = args[i + 1];
             bool ok = game != null && System.Array.IndexOf(Games, game) >= 0 && BuildAll(game);
-            if (game == null || System.Array.IndexOf(Games, game) < 0) Debug.LogError("[S29] -game circuit か -game island を指定してください");
+            if (game == null || System.Array.IndexOf(Games, game) < 0) Debug.LogError("[S29] -game circuit / island / sands / escape のどれかを指定してください");
             if (Application.isBatchMode) EditorApplication.Exit(ok ? 0 : 1);
         }
 
