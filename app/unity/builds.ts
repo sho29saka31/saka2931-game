@@ -2,7 +2,7 @@
 // このファイルは `npm run unity:sync` が書き換える。手で直さない。
 // ビルドが無いゲームは、これまでどおり three.js 版で動く。
 
-export type UnityGameId = "circuit" | "island";
+export type UnityGameId = "circuit" | "island" | "sands";
 export type UnityBuild = {
   name: string;
   version: string;
@@ -28,5 +28,13 @@ export const UNITY_BUILDS: Partial<Record<UnityGameId, UnityBuild>> = {
     "data": "/unity/island/e4295f2835/4d038960bad1bb4a73b7714c2e3730fa.data.br",
     "framework": "/unity/island/e4295f2835/20e3253a6f5dd6b5a05392b15339de8d.framework.js.br",
     "code": "/unity/island/e4295f2835/e2aefc0c33d1ef8dd4227daffeb95872.wasm.br"
+  },
+  "sands": {
+    "name": "すなの大地",
+    "version": "ef0281f048",
+    "loader": "/unity/sands/ef0281f048/15cab9e40b84465adf6186a2e800c9a1.loader.js",
+    "data": "/unity/sands/ef0281f048/7d5801d642e23bb3c62d5be9aea1d92c.data.br",
+    "framework": "/unity/sands/ef0281f048/f10b72753501780a71c128177b09d9ba.framework.js.br",
+    "code": "/unity/sands/ef0281f048/45608b5573dab50e6e2557a5f11ea65b.wasm.br"
   }
 };

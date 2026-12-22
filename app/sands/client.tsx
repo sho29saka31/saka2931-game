@@ -13,6 +13,8 @@ import type { Handle, Hud, Play, Save } from "./engine";
 import { BLOCKS, FOOD, ITEM_NAME, RECIPES, blockOf, canCraft, holdable, isUpgrade, recipeName, type Held, type ItemId, type Stock } from "./blocks";
 import { STEPS } from "./guide";
 import { KIND_NAME, VILLAGERS } from "./life";
+import { hasUnity, loadEngine, switchEngine, type EngineKind } from "../components/engineChoice";
+import { UNITY_BUILDS } from "../unity/builds";
 
 const SAVE_KEY = "sands-save";
 const TOTAL = DEFS.length;
@@ -67,6 +69,8 @@ export default function Client() {
   const handle = useRef<Handle | null>(null);
   const [hud, setHud] = useState<Hud | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "nogl" | "error">("loading");
+  const [engine, setEngine] = useState<EngineKind>("three");
+  const [progress, setProgress] = useState(0);
   const [muted, setMuted] = useState(false);
   const [saved, setSaved] = useState<Save | null>(null);
   const [best, submitBest] = useBest("sands-best", true);
@@ -109,19 +113,38 @@ export default function Client() {
   useEffect(() => {
     if (!hasWebGL()) { setState("nogl"); return; }
     let alive = true;
-    import("./engine").then(({ createSands }) => {
-      if (!alive || !mount.current) return;
-      handle.current = createSands(mount.current, mini.current, setHud, writeSave, {
-        quality: loadQuality(),
-        muted: localStorage.getItem("sands-muted") === "1",
-        onInfo: setInfo,
-        onPadStart: () => padStart.current(),
-        onPadMenu: () => padMenu.current(),
-        onLock: setLocked,
-      });
-      handle.current.setLook(setupRef.current.look, setupRef.current.invert);
+    const kind = loadEngine("sands");
+    setEngine(kind);
+    const common = {
+      quality: loadQuality(),
+      muted: localStorage.getItem("sands-muted") === "1",
+      onInfo: setInfo,
+      onPadStart: () => padStart.current(),
+      onPadMenu: () => padMenu.current(),
+      onLock: setLocked,
+    };
+    const build = UNITY_BUILDS.sands;
+    const ready = () => {
+      handle.current?.setLook(setupRef.current.look, setupRef.current.invert);
       setState("ok");
-    }).catch(() => alive && setState("error"));
+    };
+    if (kind === "unity" && build) {
+      import("./unity-engine").then(({ createUnitySands }) => {
+        if (!alive || !mount.current) return;
+        handle.current = createUnitySands(mount.current, mini.current, setHud, writeSave, build, {
+          ...common,
+          onProgress: setProgress,
+          onReady: () => alive && ready(),
+          onError: () => alive && setState("error"),
+        });
+      }).catch(() => alive && setState("error"));
+    } else {
+      import("./engine").then(({ createSands }) => {
+        if (!alive || !mount.current) return;
+        handle.current = createSands(mount.current, mini.current, setHud, writeSave, common);
+        ready();
+      }).catch(() => alive && setState("error"));
+    }
     return () => { alive = false; handle.current?.dispose(); handle.current = null; };
   }, []);
 
@@ -224,7 +247,14 @@ export default function Client() {
         {(full) => (
           <>
             <div ref={mount} className="absolute inset-0" />
-            {state === "loading" && <div className="absolute inset-0 flex items-center justify-center text-sm text-white/80">砂の大地をつくっています…</div>}
+            {state === "loading" && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-sm text-white/80">
+                <div>砂の大地をつくっています…</div>
+                {engine === "unity" && (
+                  <div className="h-1.5 w-40 overflow-hidden rounded-full bg-white/20"><div className="h-full rounded-full bg-amber-300" style={{ width: `${Math.round(progress * 100)}%` }} /></div>
+                )}
+              </div>
+            )}
             {state === "nogl" && <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-white">このブラウザでは3D表示(WebGL)が使えないため、遊べません。</div>}
             {state === "error" && <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-white">読み込みに失敗しました。ページを再読み込みしてください。</div>}
 
@@ -512,6 +542,11 @@ export default function Client() {
             <input type="checkbox" checked={showFps} onChange={(e) => { setShowFps(e.target.checked); localStorage.setItem("game3d-fps", e.target.checked ? "1" : "0"); }} />
             FPS
           </label>
+          {hasUnity("sands") && (
+            <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={() => switchEngine("sands", engine === "unity" ? "three" : "unity")}>
+              {engine === "unity" ? "軽い版で遊ぶ" : "Unity版で遊ぶ"}
+            </button>
+          )}
           <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={() => setBook((b) => !b)}>{book ? "図鑑を閉じる" : "お宝図鑑"}</button>
           <button className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100" onClick={toggleMute}>{muted ? "音を出す" : "音を消す"}</button>
         </div>
