@@ -18,7 +18,6 @@ export type Input = {
   steer: number; gas: number; brake: number;
 };
 export type CamMode = "chase" | "far" | "hood";
-export const CAM_LABEL: Record<CamMode, string> = { chase: "うしろ", far: "うしろ(遠め)", hood: "運転席" };
 export type Handle = {
   input: Input;
   start: () => void;
@@ -890,5 +889,4 @@ export function createRace(
   };
 }
 
-export const NAMES = ["あなた", "ブルー", "グリーン", "パープル"];
 export { LAPS, BOOST_TOP };
